@@ -1,0 +1,16 @@
+# Jira hook MVP configuration.
+#
+# The hook scripts are intentionally out-of-band: successful transitions print
+# nothing, so Claude does not spend tokens on Jira lifecycle details.
+
+branch_key_pattern: "([A-Z][A-Z0-9]+-[0-9]+)"
+
+todo_status: "해야 할 일"
+in_progress_status: "진행 중"
+in_pending_status: "In Pending"
+
+acli_view_command: "acli jira workitem view {key} --json"
+acli_transition_command: "acli jira workitem transition --key {key} --status {status} --yes"
+
+log_file: ".claude/harness/logs/jira-hook.log"
+state_file: ".claude/harness/state/jira-active.json"

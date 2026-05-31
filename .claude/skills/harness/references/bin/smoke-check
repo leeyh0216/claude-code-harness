@@ -1,0 +1,793 @@
+#!/usr/bin/env bash
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)"
+HARNESS_DIR="${ROOT}/.claude"
+TMP_ROOT="${TMPDIR:-/tmp}"
+WORK_DIR="${1:-"${TMP_ROOT%/}/claude-harness-smoke-$(date +%Y%m%d%H%M%S)-$$"}"
+FAILURES=0
+RESULTS_FILE="${TMPDIR:-/tmp}/claude-smoke-results.$$"
+: > "${RESULTS_FILE}"
+
+record() {
+  local status="$1"
+  local name="$2"
+  python3 - "$RESULTS_FILE" "$status" "$name" <<'PY'
+import json
+import sys
+
+path, status, name = sys.argv[1:4]
+with open(path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"status": status, "name": name}, ensure_ascii=False) + "\n")
+PY
+}
+
+pass() {
+  record pass "$1"
+}
+
+fail() {
+  record fail "$1"
+  FAILURES=$((FAILURES + 1))
+}
+
+expect_zero() {
+  local code="$1"
+  local name="$2"
+  if [ "$code" -eq 0 ]; then
+    pass "$name"
+  else
+    fail "$name (exit=${code})"
+  fi
+}
+
+expect_nonzero() {
+  local code="$1"
+  local name="$2"
+  if [ "$code" -ne 0 ]; then
+    pass "$name"
+  else
+    fail "$name (expected non-zero)"
+  fi
+}
+
+expect_contains() {
+  local text="$1"
+  local needle="$2"
+  local name="$3"
+  if printf '%s' "$text" | grep -Fq -- "$needle"; then
+    pass "$name"
+  else
+    fail "$name (missing: ${needle})"
+  fi
+}
+
+expect_equals() {
+  local actual="$1"
+  local expected="$2"
+  local name="$3"
+  if [ "$actual" = "$expected" ]; then
+    pass "$name"
+  else
+    fail "$name (actual=${actual}, expected=${expected})"
+  fi
+}
+
+mkdir -p \
+  "${WORK_DIR}/.claude/harness/logs" \
+  "${WORK_DIR}/.claude/harness/state" \
+  "${WORK_DIR}/.tmp" \
+  "${WORK_DIR}/src/main/java/com/example/controller" \
+  "${WORK_DIR}/src/main/java/com/example/domain" \
+  "${WORK_DIR}/src/main/java/com/example/infra" \
+  "${WORK_DIR}/src/main/java/com/example/config" \
+  "${WORK_DIR}/src/test/java/com/example/domain" \
+  "${WORK_DIR}/bin" \
+  "${WORK_DIR}/target/surefire-reports"
+
+cat > "${WORK_DIR}/src/main/java/com/example/controller/BadOrderController.java" <<'JAVA'
+package com.example.controller;
+
+import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Controller;
+import org.springframework.transaction.annotation.Transactional;
+
+@Data
+@Slf4j
+@Controller
+class BadOrderController {
+    @Value("${order.endpoint}")
+    private String BadEndpoint;
+
+    public void create(@PathVariable String orderNo, @RequestBody CreateOrderRequest request) {
+    }
+
+    public void find(@Pattern(regexp = "\\d{12}") @PathVariable String orderNo) {
+    }
+
+    @Transactional
+    public void BadMethod(String orderId, Exception e) {
+        log.info("orderId=" + orderId);
+        log.error("failed. message={}", e.getMessage());
+        throw new RuntimeException("failed");
+    }
+
+    record CreateOrderRequest(boolean gift) {
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/controller/GoodOrderController.java" <<'JAVA'
+package com.example.controller;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Pattern;
+import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+
+@Validated
+@RestController
+class GoodOrderController {
+    CreateOrderResponse create(
+            @Pattern(regexp = "\\d{12}") @PathVariable String orderNo,
+            @Valid @RequestBody CreateOrderRequest request
+    ) {
+        return new CreateOrderResponse(orderNo, request.gift());
+    }
+
+    record CreateOrderRequest(Boolean gift) {
+    }
+
+    record CreateOrderResponse(String orderNo, Boolean gift) {
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/infra/BadOrderRepository.java" <<'JAVA'
+package com.example.infra;
+
+import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.Repository;
+
+interface BadOrderRepository extends Repository<Object, Long> {
+    @EntityGraph(attributePaths = "lines")
+    @Query("select o from Order o where o.status = ?1")
+    Object findBad(String status);
+
+    @Modifying
+    @Query("update Order o set o.status = :status where o.id = :id")
+    void updateStatus(Long id, String status);
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/config/BadPaymentProperties.java" <<'JAVA'
+package com.example.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+@ConfigurationProperties("payment")
+record BadPaymentProperties(String endpoint) {
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/config/GoodPaymentProperties.java" <<'JAVA'
+package com.example.config;
+
+import jakarta.validation.constraints.NotBlank;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.validation.annotation.Validated;
+
+@Validated
+@ConfigurationProperties("payment")
+record GoodPaymentProperties(@NotBlank String endpoint) {
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/domain/Order.java" <<'JAVA'
+package com.example.domain;
+
+final class Order {
+    private final String orderId;
+    private OrderStatus status;
+
+    private Order(String orderId, OrderStatus status) {
+        if (orderId == null || orderId.isBlank()) {
+            throw new IllegalArgumentException("orderId is required");
+        }
+        this.orderId = orderId;
+        this.status = status;
+    }
+
+    static Order create(String orderId) {
+        return new Order(orderId, OrderStatus.CREATED);
+    }
+
+    void cancel() {
+        if (status == OrderStatus.SHIPPED) {
+            throw new OrderCannotBeCanceledException(orderId);
+        }
+        status = OrderStatus.CANCELED;
+    }
+}
+
+enum OrderStatus {
+    CREATED,
+    CANCELED,
+    SHIPPED
+}
+
+final class OrderCannotBeCanceledException extends RuntimeException {
+    OrderCannotBeCanceledException(String orderId) {
+        super("order cannot be canceled: " + orderId);
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/domain/BadOrderLine.java" <<'JAVA'
+package com.example.domain;
+
+import jakarta.persistence.ManyToOne;
+
+class BadOrderLine {
+    @ManyToOne
+    private Order order;
+}
+JAVA
+
+cat > "${WORK_DIR}/src/main/java/com/example/domain/GoodOrderLine.java" <<'JAVA'
+package com.example.domain;
+
+import jakarta.persistence.FetchType;
+import jakarta.persistence.ManyToOne;
+
+class GoodOrderLine {
+    @ManyToOne(fetch = FetchType.LAZY)
+    private Order order;
+}
+JAVA
+
+cat > "${WORK_DIR}/src/test/java/com/example/domain/BadOrderTest.java" <<'JAVA'
+package com.example.domain;
+
+final class BadOrderTest {
+    void cancelKeepsReason() {
+        // given
+        Order order = Order.create("ORDER-1");
+
+        // when
+        order.cancel();
+
+        // then
+        assert order != null;
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/src/test/java/com/example/domain/GoodOrderTest.java" <<'JAVA'
+package com.example.domain;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+final class GoodOrderTest {
+    @Test
+    @DisplayName("cancel changes status")
+    void cancelChangesStatus() {
+        // given
+        Order order = Order.create("ORDER-1");
+
+        // when
+        order.cancel();
+
+        // then
+        org.junit.jupiter.api.Assertions.assertNotNull(order);
+    }
+
+    @RepeatedTest(1)
+    @DisplayName("cancel can be verified repeatedly")
+    void cancelRepeatedly() {
+        // given
+        Order order = Order.create("ORDER-1");
+
+        // when
+        order.cancel();
+
+        // then
+        org.junit.jupiter.api.Assertions.assertNotNull(order);
+    }
+
+    @ParameterizedTest
+    @DisplayName("parameterized annotation block is accepted")
+    @CsvSource({
+        "' '",
+        "''"
+    })
+    void parameterizedAnnotationBlockIsAccepted(String reason) {
+        // given
+        Order order = Order.create("ORDER-1");
+
+        // when
+        order.cancel();
+
+        // then
+        org.junit.jupiter.api.Assertions.assertNotNull(reason);
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/src/test/java/com/example/domain/BadDisplayNameTest.java" <<'JAVA'
+package com.example.domain;
+
+import org.junit.jupiter.api.Test;
+
+final class BadDisplayNameTest {
+    @Test
+    void cancelWithoutDisplayName() {
+        // given
+        Order order = Order.create("ORDER-1");
+
+        // when
+        order.cancel();
+
+        // then
+        org.junit.jupiter.api.Assertions.assertNotNull(order);
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/src/test/java/com/example/domain/HelperOnlyTest.java" <<'JAVA'
+package com.example.domain;
+
+final class HelperOnlyTest {
+    Order newOrder() {
+        return Order.create("ORDER-1");
+    }
+}
+JAVA
+
+cat > "${WORK_DIR}/target/surefire-reports/TEST-pass.xml" <<'XML'
+<testsuite name="SmokePassTest" tests="2" failures="0" errors="0" skipped="0" time="0.012">
+  <testcase classname="SmokePassTest" name="passesOne" time="0.001"/>
+  <testcase classname="SmokePassTest" name="passesTwo" time="0.001"/>
+</testsuite>
+XML
+
+cat > "${WORK_DIR}/target/surefire-reports/TEST-fail.xml" <<'XML'
+<testsuite name="SmokeFailTest" tests="2" failures="1" errors="0" skipped="0" time="0.034">
+  <testcase classname="SmokeFailTest" name="passes" time="0.001"/>
+  <testcase classname="SmokeFailTest" name="fails" time="0.001">
+    <failure message="expected CREATED but was CANCELED">java.lang.AssertionError: expected CREATED but was CANCELED (SmokeFailTest.java:42)</failure>
+  </testcase>
+</testsuite>
+XML
+
+cat > "${WORK_DIR}/.claude/harness/config.yaml" <<'YAML'
+branch_key_pattern: "([A-Z][A-Z0-9]+-[0-9]+)"
+todo_status: "해야 할 일"
+in_progress_status: "진행 중"
+in_pending_status: "In Pending"
+acli_view_command: "./fake-acli view {key}"
+acli_transition_command: './fake-acli transition {key} "{status}"'
+log_file: ".claude/harness/logs/jira-hook.log"
+state_file: ".claude/harness/state/jira-active.json"
+YAML
+
+cat > "${WORK_DIR}/fake-acli" <<'SH'
+#!/usr/bin/env bash
+set -eu
+mkdir -p .tmp
+command="${1:-}"
+key="${2:-}"
+case "${command}" in
+  view)
+    status="해야 할 일"
+    if [ -f .tmp/jira-status ]; then
+      status="$(cat .tmp/jira-status)"
+    fi
+    printf '{"key":"%s","status":"%s"}\n' "${key}" "${status}"
+    ;;
+  transition)
+    status="${3:-}"
+    printf '%s' "${status}" > .tmp/jira-status
+    printf '%s:%s\n' "${key}" "${status}" >> .tmp/jira-history
+    printf 'ok\n'
+    ;;
+  *)
+    printf 'unknown fake-acli command\n' >&2
+    exit 2
+    ;;
+esac
+SH
+chmod +x "${WORK_DIR}/fake-acli"
+
+cat > "${WORK_DIR}/bin/gh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+mkdir -p .tmp/gh
+printf '%s\n' "$*" >> .tmp/gh/calls.log
+
+if [ "${1:-}" = "api" ]; then
+  shift
+  method="GET"
+  endpoint=""
+  body_file=""
+  path=""
+  line=""
+  side="RIGHT"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -X|--method)
+        shift
+        method="${1:-}"
+        ;;
+      -F|--field)
+        shift
+        value="${1:-}"
+        case "${value}" in
+          body=@*)
+            body_file="${value#body=@}"
+            ;;
+          path=*)
+            path="${value#path=}"
+            ;;
+          line=*)
+            line="${value#line=}"
+            ;;
+          side=*)
+            side="${value#side=}"
+            ;;
+        esac
+        ;;
+      --paginate)
+        ;;
+      repos/*)
+        endpoint="$1"
+        ;;
+    esac
+    shift || true
+  done
+
+  if [ "${method}" = "GET" ] && [ "${endpoint}" = "repos/{owner}/{repo}/pulls/7/comments" ]; then
+    if [ -f .tmp/gh/inline-comments.json ] && [ -f .tmp/gh/inline-replies.json ]; then
+      python3 -c 'import json; print(json.dumps(json.load(open(".tmp/gh/inline-comments.json")) + json.load(open(".tmp/gh/inline-replies.json"))))'
+    elif [ -f .tmp/gh/inline-comments.json ]; then
+      cat .tmp/gh/inline-comments.json
+    else
+      printf '[]\n'
+    fi
+    exit 0
+  fi
+
+  if [ "${method}" = "POST" ] && [ "${endpoint}" = "repos/{owner}/{repo}/pulls/7/comments" ]; then
+    body=""
+    if [ -n "${body_file}" ] && [ -f "${body_file}" ]; then
+      body="$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1], encoding="utf-8").read()))' "${body_file}")"
+    else
+      body='""'
+    fi
+    cat > .tmp/gh/inline-comments.json <<JSON
+[{"id":101,"path":"${path}","line":${line:-1},"side":"${side}","user":{"login":"reviewer1"},"html_url":"https://github.example/acme/order/pull/7#discussion_r101","body":${body}}]
+JSON
+    cat <<'JSON'
+{"id":101,"html_url":"https://github.example/acme/order/pull/7#discussion_r101"}
+JSON
+    exit 0
+  fi
+
+  if [ "${method}" = "POST" ] && [ "${endpoint}" = "repos/{owner}/{repo}/pulls/7/comments/101/replies" ]; then
+    body=""
+    if [ -n "${body_file}" ] && [ -f "${body_file}" ]; then
+      body="$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1], encoding="utf-8").read()))' "${body_file}")"
+    else
+      body='""'
+    fi
+    cat > .tmp/gh/inline-replies.json <<JSON
+[{"id":102,"in_reply_to_id":101,"path":"src/main/java/com/example/domain/Order.java","line":12,"side":"RIGHT","user":{"login":"author1"},"html_url":"https://github.example/acme/order/pull/7#discussion_r102","body":${body}}]
+JSON
+    cat <<'JSON'
+{"id":102,"html_url":"https://github.example/acme/order/pull/7#discussion_r102"}
+JSON
+    exit 0
+  fi
+
+  printf 'unsupported fake gh api endpoint: %s %s\n' "${method}" "${endpoint}" >&2
+  exit 2
+fi
+
+if [ "${1:-}" != "pr" ]; then
+  printf 'fake gh supports pr only\n' >&2
+  exit 2
+fi
+
+command="${2:-}"
+case "${command}" in
+  view)
+    if printf '%s\n' "$*" | grep -Fq -- "--comments"; then
+      cat <<'TXT'
+reviewer1 commented on src/main/java/com/example/domain/Order.java:12
+Order cancellation should preserve the business reason for audit.
+TXT
+    elif printf '%s\n' "$*" | grep -Fq -- "--json"; then
+      cat <<'JSON'
+{"number":7,"headRefOid":"abc123","url":"https://github.example/acme/order/pull/7","headRefName":"feature/ABC-123-smoke","baseRefName":"main","reviewDecision":"CHANGES_REQUESTED","comments":[{"author":{"login":"reviewer1"},"body":"Please preserve cancel reason","path":"src/main/java/com/example/domain/Order.java","line":12}]}
+JSON
+    else
+      cat <<'TXT'
+title: ABC-123 order cancellation audit
+state: OPEN
+TXT
+    fi
+    ;;
+  comment)
+    body_file=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--body-file" ]; then
+        shift
+        body_file="${1:-}"
+      fi
+      shift || true
+    done
+    if [ -n "${body_file}" ] && [ -f "${body_file}" ]; then
+      cat "${body_file}" >> .tmp/gh/pr-comments.md
+    fi
+    printf 'https://github.example/acme/order/pull/7#issuecomment-1\n'
+    ;;
+  review)
+    body_file=""
+    mode=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --body-file)
+          shift
+          body_file="${1:-}"
+          ;;
+        --comment|--approve|--request-changes)
+          mode="$1"
+          ;;
+      esac
+      shift || true
+    done
+    printf '%s\n' "${mode}" >> .tmp/gh/reviews.log
+    if [ -n "${body_file}" ] && [ -f "${body_file}" ]; then
+      cat "${body_file}" >> .tmp/gh/review-comments.md
+    fi
+    printf 'submitted review\n'
+    ;;
+  diff)
+    cat <<'TXT'
+diff --git a/src/main/java/com/example/domain/Order.java b/src/main/java/com/example/domain/Order.java
+TXT
+    ;;
+  checks)
+    printf 'All checks were successful\n'
+    ;;
+  create)
+    printf 'https://github.example/acme/order/pull/7\n'
+    ;;
+  *)
+    printf 'unsupported fake gh pr command: %s\n' "${command}" >&2
+    exit 2
+    ;;
+esac
+SH
+chmod +x "${WORK_DIR}/bin/gh"
+
+static_bad_output="$(CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static_check.py" --all 2>&1)"
+static_bad_code=$?
+expect_zero "${static_bad_code}" "static-check leaves Java source rules to Semgrep"
+expect_contains "${static_bad_output}" '"violations": 0' "static-check Java pass JSON has no dependency findings"
+
+semgrep_harness_text="$(cat "${HARNESS_DIR}/semgrep/java-harness.yml")"
+expect_contains "${semgrep_harness_text}" "JAVA_LOMBOK_DATA" "Semgrep harness contains @Data rule"
+expect_contains "${semgrep_harness_text}" "JAVA_METHOD_CAMEL_CASE" "Semgrep harness contains method naming rule"
+expect_contains "${semgrep_harness_text}" "SPRING_CONTROLLER_TRANSACTIONAL" "Semgrep harness contains controller transaction rule"
+expect_contains "${semgrep_harness_text}" "SPRING_NO_ENTITY_GRAPH" "Semgrep harness contains @EntityGraph rule"
+expect_contains "${semgrep_harness_text}" "SPRING_QUERY_POSITIONAL_PARAM" "Semgrep harness contains positional query param rule"
+expect_contains "${semgrep_harness_text}" "SPRING_BULK_MUTATION_QUERY" "Semgrep harness contains bulk mutation rule"
+expect_contains "${semgrep_harness_text}" "SPRING_CONFIG_PROPERTIES_VALIDATED" "Semgrep harness contains unvalidated properties rule"
+expect_contains "${semgrep_harness_text}" "SPRING_CONFIG_PROPERTY_CONSTRAINT" "Semgrep harness contains config property constraint rule"
+expect_contains "${semgrep_harness_text}" "SPRING_REQUEST_BOOLEAN_WRAPPER" "Semgrep harness contains primitive boolean request rule"
+expect_contains "${semgrep_harness_text}" "SPRING_CONTROLLER_VALIDATED" "Semgrep harness contains controller @Validated rule"
+expect_contains "${semgrep_harness_text}" "SPRING_REQUEST_BODY_VALID" "Semgrep harness contains request body @Valid rule"
+expect_contains "${semgrep_harness_text}" "SPRING_HTTP_PARAM_CONSTRAINT" "Semgrep harness contains HTTP param constraint rule"
+expect_contains "${semgrep_harness_text}" "JAVA_EXCEPTION_LOG_OBJECT" "Semgrep harness contains e.getMessage logging rule"
+expect_contains "${semgrep_harness_text}" "SPRING_ENTITY_LAZY_ASSOCIATION" "Semgrep harness contains lazy association rule"
+expect_contains "${semgrep_harness_text}" "JAVA_TEST_MISSING_TEST_ANNOTATION" "Semgrep harness contains JUnit annotation rule"
+expect_contains "${semgrep_harness_text}" "JAVA_TEST_NO_ASSERT_KEYWORD" "Semgrep harness contains Java assert rule"
+expect_contains "${semgrep_harness_text}" "JAVA_TEST_DISPLAY_NAME" "Semgrep harness contains DisplayName rule"
+
+static_good_output="$(CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static_check.py" "${WORK_DIR}/src/main/java/com/example/config/GoodPaymentProperties.java" "${WORK_DIR}/src/main/java/com/example/controller/GoodOrderController.java" "${WORK_DIR}/src/main/java/com/example/domain/Order.java" "${WORK_DIR}/src/main/java/com/example/domain/GoodOrderLine.java" "${WORK_DIR}/src/test/java/com/example/domain/GoodOrderTest.java" "${WORK_DIR}/src/test/java/com/example/domain/HelperOnlyTest.java" 2>&1)"
+static_good_code=$?
+expect_zero "${static_good_code}" "static-check accepts good config, controller, domain, lazy association, JUnit sample, and test helpers"
+
+hook_payload='{"tool_input":{"file_path":"src/main/java/com/example/controller/BadOrderController.java"}}'
+hook_output="$(printf '%s' "${hook_payload}" | CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static-check-on-edit.sh" 2>&1)"
+hook_code=$?
+expect_zero "${hook_code}" "PostToolUse static hook accepts edited Java and leaves source rules to Semgrep"
+
+printf '<testsuite tests="1"/>\n' > "${WORK_DIR}/.tmp/post-tool-report.xml"
+artifact_hook_payload='{"tool_input":{"file_path":".tmp/post-tool-report.xml"}}'
+artifact_hook_output="$(printf '%s' "${artifact_hook_payload}" | CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static-check-on-edit.sh" 2>&1)"
+artifact_hook_code=$?
+expect_nonzero "${artifact_hook_code}" "PostToolUse static hook detects generated artifact"
+expect_contains "${artifact_hook_output}" "HARNESS_GENERATED_ARTIFACT_COMMITTED" "PostToolUse hook reports generated artifact"
+
+summary_pass_output="$(CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/skills/implement/references/bin/test-summary" --report target/surefire-reports/TEST-pass.xml -- true 2>&1)"
+summary_pass_code=$?
+expect_zero "${summary_pass_code}" "test-summary succeeds on passing JUnit XML"
+expect_contains "${summary_pass_output}" '"success": true' "test-summary pass JSON success"
+expect_contains "${summary_pass_output}" '"total": 2' "test-summary pass JSON total"
+
+summary_fail_output="$(CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/skills/implement/references/bin/test-summary" --report target/surefire-reports/TEST-fail.xml -- true 2>&1)"
+summary_fail_code=$?
+expect_nonzero "${summary_fail_code}" "test-summary fails on failing JUnit XML"
+expect_contains "${summary_fail_output}" '"failed": 1' "test-summary fail JSON failed count"
+expect_contains "${summary_fail_output}" 'SmokeFailTest.java' "test-summary extracts failure location"
+
+(cd "${WORK_DIR}" && git init -q && git config user.email smoke@example.invalid && git config user.name "Harness Smoke" && git checkout -q -b feature/ABC-123-smoke)
+jira_key_output="$(cd "${WORK_DIR}" && CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/skills/commit/references/bin/jira-key" --plain)"
+expect_equals "${jira_key_output}" "ABC-123" "jira-key extracts branch ticket key"
+
+git_artifact_output="$(
+  cd "${WORK_DIR}" &&
+    git add . &&
+    git commit -q -m init &&
+    printf '<testsuite tests="1"/>\n' > .tmp/generated-report.xml &&
+    CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static_check.py" --changed 2>&1
+)"
+git_artifact_code=$?
+expect_nonzero "${git_artifact_code}" "static-check changed detects generated artifacts"
+expect_contains "${git_artifact_output}" "HARNESS_GENERATED_ARTIFACT_COMMITTED" "static-check catches generated artifact path"
+(cd "${WORK_DIR}" && rm -f .tmp/generated-report.xml .tmp/post-tool-report.xml && git add -u .tmp && git commit -q -m remove-generated-report-fixtures)
+
+staged_markdown_output="$(
+  cd "${WORK_DIR}" &&
+    printf 'comment draft\n' > .tmp/staged-comment.md &&
+    git add .tmp/staged-comment.md &&
+    CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static_check.py" --staged 2>&1
+)"
+staged_markdown_code=$?
+(cd "${WORK_DIR}" && git reset -q .tmp/staged-comment.md && rm -f .tmp/staged-comment.md)
+expect_nonzero "${staged_markdown_code}" "static-check staged detects .tmp markdown"
+expect_contains "${staged_markdown_output}" "HARNESS_GENERATED_ARTIFACT_COMMITTED" "static-check staged blocks .tmp markdown"
+
+artifact_delete_output="$(
+  cd "${WORK_DIR}" &&
+    mkdir -p .tmp &&
+    printf '<testsuite tests="1"/>\n' > .tmp/delete-me-report.xml &&
+    git add .tmp/delete-me-report.xml &&
+    git commit -q -m add-generated-report-for-delete-check &&
+    rm .tmp/delete-me-report.xml &&
+    CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/static_check.py" --changed 2>&1
+)"
+artifact_delete_code=$?
+expect_zero "${artifact_delete_code}" "static-check changed allows generated artifact deletion"
+
+: > "${WORK_DIR}/.tmp/jira-history"
+
+CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/jira-on-prompt.sh" </dev/null
+prompt_status="$(cat "${WORK_DIR}/.tmp/jira-status")"
+expect_equals "${prompt_status}" "진행 중" "Jira prompt hook moves work to in progress"
+expect_contains "$(cat "${WORK_DIR}/.tmp/jira-history")" "ABC-123:해야 할 일" "Jira prompt hook starts from todo"
+expect_contains "$(cat "${WORK_DIR}/.tmp/jira-history")" "ABC-123:진행 중" "Jira prompt hook transitions to in progress"
+
+CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/jira-on-stop.sh" </dev/null
+stop_status="$(cat "${WORK_DIR}/.tmp/jira-status")"
+expect_equals "${stop_status}" "In Pending" "Jira stop hook moves in-progress work to pending"
+
+printf 'Review' > "${WORK_DIR}/.tmp/jira-status"
+: > "${WORK_DIR}/.tmp/jira-history"
+CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/jira-on-session-end.sh" </dev/null
+session_status="$(cat "${WORK_DIR}/.tmp/jira-status")"
+expect_equals "${session_status}" "In Pending" "Jira session-end hook moves other status through pending"
+expect_contains "$(cat "${WORK_DIR}/.tmp/jira-history")" "ABC-123:해야 할 일" "Jira session-end hook resets to todo before pending"
+expect_contains "$(cat "${WORK_DIR}/.tmp/jira-history")" "ABC-123:In Pending" "Jira session-end hook transitions to pending"
+
+history_before="$(wc -l < "${WORK_DIR}/.tmp/jira-history" | tr -d ' ')"
+(cd "${WORK_DIR}" && git checkout -q -b no-ticket-smoke)
+jira_no_key_output="$(cd "${WORK_DIR}" && CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/skills/commit/references/bin/jira-key" --plain)"
+expect_equals "${jira_no_key_output}" "" "jira-key prints nothing without ticket key"
+CLAUDE_PROJECT_DIR="${WORK_DIR}" "${HARNESS_DIR}/hooks/jira-on-prompt.sh" </dev/null
+history_after="$(wc -l < "${WORK_DIR}/.tmp/jira-history" | tr -d ' ')"
+expect_equals "${history_after}" "${history_before}" "Jira hook no-ops when branch has no ticket key"
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" gh pr view 7 --json number,url,headRefName,baseRefName,reviewDecision,latestReviews,comments > .tmp/pr-view.json)
+gh_view_code=$?
+expect_zero "${gh_view_code}" "PR feedback simulation fetches PR JSON through gh"
+expect_contains "$(cat "${WORK_DIR}/.tmp/pr-view.json")" "CHANGES_REQUESTED" "PR feedback simulation sees requested changes"
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" gh pr view 7 --comments > .tmp/pr-comments.txt)
+gh_comments_code=$?
+expect_zero "${gh_comments_code}" "PR feedback simulation fetches comments through gh"
+expect_contains "$(cat "${WORK_DIR}/.tmp/pr-comments.txt")" "preserve the business reason" "PR feedback simulation sees teammate comment"
+
+cat > "${WORK_DIR}/.tmp/pr-inline-comment.md" <<'MD'
+INLINE_TEAMMATE_SIMULATION
+
+주문 취소 사유를 저장하는 라인에 대해 확인이 필요합니다.
+MD
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" "${HARNESS_DIR}/skills/pr-review/references/bin/gh-pr-inline-comment" comment 7 --path src/main/java/com/example/domain/Order.java --line 12 --body-file .tmp/pr-inline-comment.md > .tmp/pr-inline-comment-result.json)
+inline_comment_code=$?
+expect_zero "${inline_comment_code}" "PR review simulation posts inline line comment"
+expect_contains "$(cat "${WORK_DIR}/.tmp/pr-inline-comment-result.json")" '"id": 101' "PR review simulation returns inline comment id"
+
+cat > "${WORK_DIR}/.tmp/pr-feedback-reply.md" <<'MD'
+반영했습니다.
+
+- 주문 취소 사유를 도메인 상태 변경에 포함했습니다.
+- 관련 테스트를 추가했습니다.
+- `.claude/skills/implement/references/bin/test-summary -- mvn test -Dtest=OrderTest` 기준으로 검증했습니다.
+MD
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" "${HARNESS_DIR}/skills/pr-feedback/references/bin/gh-pr-inline-comment" reply 7 101 --body-file .tmp/pr-feedback-reply.md > .tmp/pr-inline-reply-result.json)
+inline_reply_code=$?
+expect_zero "${inline_reply_code}" "PR feedback simulation replies to inline comment"
+expect_contains "$(cat "${WORK_DIR}/.tmp/pr-inline-reply-result.json")" '"id": 102' "PR feedback simulation returns inline reply id"
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" "${HARNESS_DIR}/skills/pr-feedback/references/bin/gh-pr-inline-comment" list 7 > .tmp/pr-inline-list.json)
+inline_list_code=$?
+expect_zero "${inline_list_code}" "PR feedback simulation lists inline comments"
+expect_contains "$(cat "${WORK_DIR}/.tmp/pr-inline-list.json")" '"reply_to_id": 101' "PR feedback simulation verifies inline reply thread"
+
+cat > "${WORK_DIR}/.tmp/pr-feedback-review.md" <<'MD'
+리뷰 피드백 반영 완료했습니다. 취소 사유는 도메인 메서드 입력으로 받고 감사 추적에 남도록 정리했습니다.
+MD
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" gh pr review 7 --comment --body-file .tmp/pr-feedback-review.md > .tmp/pr-review-result.txt)
+gh_review_code=$?
+expect_zero "${gh_review_code}" "PR feedback simulation submits gh review comment"
+expect_contains "$(cat "${WORK_DIR}/.tmp/gh/reviews.log")" "--comment" "PR feedback simulation uses review comment mode"
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" gh pr diff 7 > .tmp/pr-diff.txt)
+gh_diff_code=$?
+expect_zero "${gh_diff_code}" "PR review simulation fetches diff through gh"
+expect_contains "$(cat "${WORK_DIR}/.tmp/pr-diff.txt")" "diff --git" "PR review simulation has diff context"
+
+cat > "${WORK_DIR}/.tmp/pr-review-body.md" <<'MD'
+변경 요청합니다.
+
+- 주문 취소 감사 사유가 누락되어 운영 추적성이 떨어집니다.
+MD
+
+(cd "${WORK_DIR}" && PATH="${WORK_DIR}/bin:${PATH}" gh pr review 7 --request-changes --body-file .tmp/pr-review-body.md > .tmp/pr-review-request-result.txt)
+gh_request_changes_code=$?
+expect_zero "${gh_request_changes_code}" "PR review simulation submits request changes through gh"
+expect_contains "$(cat "${WORK_DIR}/.tmp/gh/reviews.log")" "--request-changes" "PR review simulation uses request-changes mode"
+
+python3 - "$RESULTS_FILE" "$FAILURES" "$WORK_DIR" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+failures = int(sys.argv[2])
+work_dir = sys.argv[3]
+checks = []
+with open(path, encoding="utf-8") as handle:
+    for line in handle:
+        if line.strip():
+            checks.append(json.loads(line))
+payload = {
+    "schema_version": "smoke-check.v1",
+    "status": "pass" if failures == 0 else "fail",
+    "work_dir": work_dir,
+    "summary": {"checks": len(checks), "failures": failures},
+    "checks": checks,
+}
+print(json.dumps(payload, ensure_ascii=False, indent=2))
+PY
+rm -f "${RESULTS_FILE}"
+
+if [ "${FAILURES}" -eq 0 ]; then
+  exit 0
+fi
+exit 1

@@ -1,0 +1,10 @@
+.DS_Store
+.tmp/
+*.log
+*.pyc
+__pycache__/
+.claude/tmp/
+.claude/harness/logs/*
+!.claude/harness/logs/.gitkeep
+.claude/harness/state/*
+!.claude/harness/state/.gitkeep

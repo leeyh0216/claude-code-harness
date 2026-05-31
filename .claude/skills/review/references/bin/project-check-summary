@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""Detect configured project quality tools and emit one JSON summary.
+
+Global harness policy: reuse tools already configured by the project. Do not
+install packages, add Maven plugins, or introduce new rulesets here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+from xml.etree import ElementTree
+
+
+JUNIT_GLOBS = (
+    "target/surefire-reports/TEST-*.xml",
+    "target/failsafe-reports/TEST-*.xml",
+    "build/test-results/test/TEST-*.xml",
+    "**/target/surefire-reports/TEST-*.xml",
+    "**/target/failsafe-reports/TEST-*.xml",
+    "**/build/test-results/test/TEST-*.xml",
+    ".tmp/test-results/**/*.xml",
+    "**/.tmp/test-results/**/*.xml",
+    "junit*.xml",
+    "**/junit*.xml",
+)
+COVERAGE_GLOBS = (
+    "target/site/jacoco/jacoco.xml",
+    "target/site/jacoco-aggregate/jacoco.xml",
+    "**/target/site/jacoco/jacoco.xml",
+    "**/target/site/jacoco-aggregate/jacoco.xml",
+    "coverage.xml",
+    "**/coverage.xml",
+)
+CHECKSTYLE_GLOBS = ("target/checkstyle-result.xml", "**/target/checkstyle-result.xml")
+PMD_GLOBS = ("target/pmd.xml", "**/target/pmd.xml", "target/site/pmd.xml", "**/target/site/pmd.xml")
+SPOTBUGS_GLOBS = (
+    "target/spotbugsXml.xml",
+    "**/target/spotbugsXml.xml",
+    "target/site/spotbugs.xml",
+    "**/target/site/spotbugs.xml",
+)
+ESLINT_GLOBS = (".tmp/eslint*.json", "reports/eslint*.json", "eslint*.json", "**/eslint*.json")
+SEMGREP_GLOBS = (".tmp/semgrep*.json", "reports/semgrep*.json", "semgrep*.json", "**/semgrep*.json")
+EXCLUDED_DIRS = {".git", "node_modules", "target", "build"}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Summarize configured project checks as JSON.")
+    parser.add_argument("--run-configured", action="store_true", help="Run configured project commands before parsing.")
+    parser.add_argument("--tail-lines", type=int, default=40)
+    return parser.parse_args()
+
+
+def root_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def run(command: list[str], cwd: Path, tail_lines: int, root: Path | None = None) -> dict[str, Any]:
+    started = time.monotonic()
+    completed = subprocess.run(
+        command,
+        cwd=cwd,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    output = (completed.stdout + "\n" + completed.stderr).splitlines()
+    result = {
+        "command": " ".join(shlex.quote(part) for part in command),
+        "exit_code": completed.returncode,
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "output_tail": output[-tail_lines:] if len(output) > tail_lines else output,
+    }
+    if root is not None:
+        result["cwd"] = module_name(root, cwd)
+    return result
+
+
+def find_files(root: Path, patterns: tuple[str, ...], *, excluded_dirs: set[str] | None = EXCLUDED_DIRS) -> list[Path]:
+    result: set[Path] = set()
+    for pattern in patterns:
+        result.update(
+            path.resolve()
+            for path in root.glob(pattern)
+            if path.is_file() and not is_excluded(path, root, excluded_dirs)
+        )
+    return sorted(result)
+
+
+def is_excluded(path: Path, root: Path, excluded_dirs: set[str] | None = EXCLUDED_DIRS) -> bool:
+    try:
+        relative = path.resolve().relative_to(root)
+    except ValueError:
+        return True
+    return bool(excluded_dirs) and any(part in excluded_dirs for part in relative.parts)
+
+
+def module_name(root: Path, path: Path) -> str:
+    try:
+        relative = path.resolve().relative_to(root)
+    except ValueError:
+        return str(path)
+    if str(relative) == ".":
+        return "."
+    return relative.as_posix()
+
+
+def module_for_path(root: Path, path: Path) -> str:
+    current = path.resolve().parent
+    while current != root and current.parent != current:
+        if (current / "package.json").is_file() or (current / "pom.xml").is_file():
+            return module_name(root, current)
+        current = current.parent
+    return "."
+
+
+def find_project_files(root: Path, name: str) -> list[Path]:
+    return find_files(root, (name, f"**/{name}"))
+
+
+def has_maven(root: Path) -> bool:
+    return bool(find_project_files(root, "pom.xml"))
+
+
+def maven_command(root: Path) -> str:
+    return "./mvnw" if (root / "mvnw").exists() else "mvn"
+
+
+def pom_text(root: Path) -> str:
+    return "\n".join(read_text(path) for path in find_project_files(root, "pom.xml"))
+
+
+def read_package_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+
+
+def package_modules(root: Path) -> list[dict[str, Any]]:
+    modules: list[dict[str, Any]] = []
+    for path in find_project_files(root, "package.json"):
+        package = read_package_json(path)
+        if package:
+            modules.append({"dir": path.parent, "package": package})
+    return modules
+
+
+def detect(root: Path) -> dict[str, bool]:
+    pom = pom_text(root)
+    packages = package_modules(root)
+    scripts_by_module = [
+        module["package"].get("scripts")
+        for module in packages
+        if isinstance(module["package"].get("scripts"), dict)
+    ]
+    return {
+        "maven": has_maven(root),
+        "jacoco": "jacoco-maven-plugin" in pom,
+        "checkstyle": "maven-checkstyle-plugin" in pom,
+        "pmd": "maven-pmd-plugin" in pom,
+        "spotbugs": "spotbugs-maven-plugin" in pom,
+        "npm": bool(packages),
+        "eslint": any(
+            (module["dir"] / name).exists()
+            for module in packages
+            for name in ("eslint.config.js", "eslint.config.mjs", ".eslintrc", ".eslintrc.json")
+        )
+        or any("lint" in scripts for scripts in scripts_by_module),
+        "typescript": any((module["dir"] / "tsconfig.json").exists() for module in packages)
+        or any("typecheck" in scripts for scripts in scripts_by_module),
+        "node_test": any("test" in scripts for scripts in scripts_by_module),
+        "semgrep": semgrep_config(root) is not None or any("semgrep" in scripts for scripts in scripts_by_module),
+    }
+
+
+def semgrep_config(root: Path) -> Path | None:
+    for candidate in (
+        root / ".semgrep" / "claude-harness-java.yml",
+        root / ".semgrep.yml",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def configured_runs(root: Path, detected: dict[str, bool], tail_lines: int) -> list[dict[str, Any]]:
+    runs: list[dict[str, Any]] = []
+    if detected["maven"]:
+        mvn = maven_command(root)
+        runs.append({"tool": "maven-test", **run([mvn, "-q", "test"], root, tail_lines, root)})
+        if detected["jacoco"]:
+            runs.append({"tool": "jacoco", **run([mvn, "-q", "jacoco:report"], root, tail_lines, root)})
+        if detected["checkstyle"]:
+            runs.append({"tool": "checkstyle", **run([mvn, "-q", "checkstyle:checkstyle"], root, tail_lines, root)})
+        if detected["pmd"]:
+            runs.append({"tool": "pmd", **run([mvn, "-q", "pmd:pmd"], root, tail_lines, root)})
+        if detected["spotbugs"]:
+            runs.append({"tool": "spotbugs", **run([mvn, "-q", "spotbugs:spotbugs"], root, tail_lines, root)})
+    for module in package_modules(root):
+        package_dir = module["dir"]
+        package = module["package"]
+        scripts = package.get("scripts") if isinstance(package.get("scripts"), dict) else {}
+        package_manager = package_manager_for(package_dir, root)
+        for script in ("lint", "typecheck", "test"):
+            if script in scripts:
+                runs.append(
+                    {
+                        "tool": f"node-{script}",
+                        "module": module_name(root, package_dir),
+                        **run([package_manager, "run", script], package_dir, tail_lines, root),
+                    }
+                )
+    config = semgrep_config(root)
+    if config is not None and shutil.which("semgrep"):
+        output = root / ".tmp" / "semgrep-claude-harness.json"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        semgrep_run = run(
+            ["semgrep", "--config", str(config), "--json", "--output", str(output), "."],
+            root,
+            tail_lines,
+            root,
+        )
+        runs.append({"tool": "semgrep", **semgrep_run})
+    return runs
+
+
+def package_manager_for(package_dir: Path, root: Path) -> str:
+    current = package_dir
+    while current == root or root in current.parents:
+        if (current / "pnpm-lock.yaml").exists():
+            return "pnpm"
+        if (current / "yarn.lock").exists():
+            return "yarn"
+        if current == root:
+            break
+        current = current.parent
+    return "npm"
+
+
+def strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def percent(covered: int, missed: int) -> float | None:
+    total = covered + missed
+    return None if total == 0 else round((covered / total) * 100, 2)
+
+
+def parse_int(value: str | None) -> int:
+    try:
+        return int(float(value or "0"))
+    except ValueError:
+        return 0
+
+
+def parse_junit(root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    summary: dict[str, Any] = {"total": 0, "failures": 0, "errors": 0, "skipped": 0, "reports": []}
+    findings: list[dict[str, Any]] = []
+    for path in find_files(root, JUNIT_GLOBS, excluded_dirs={".git", "node_modules"}):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        module = module_for_path(root, path)
+        report = {
+            "module": module,
+            "path": str(path.relative_to(root)),
+            "total": 0,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0,
+        }
+        suites = [xml] if strip_ns(xml.tag) == "testsuite" else [item for item in xml.iter() if strip_ns(item.tag) == "testsuite"]
+        for suite in suites:
+            total = parse_int(suite.attrib.get("tests"))
+            failures = parse_int(suite.attrib.get("failures"))
+            errors = parse_int(suite.attrib.get("errors"))
+            skipped = parse_int(suite.attrib.get("skipped"))
+            summary["total"] += total
+            summary["failures"] += failures
+            summary["errors"] += errors
+            summary["skipped"] += skipped
+            report["total"] += total
+            report["failures"] += failures
+            report["errors"] += errors
+            report["skipped"] += skipped
+            for testcase in suite:
+                if strip_ns(testcase.tag) != "testcase":
+                    continue
+                for child in testcase:
+                    if strip_ns(child.tag) in {"failure", "error"}:
+                        findings.append(
+                            {
+                                "tool": "junit",
+                                "type": "test",
+                                "severity": "error",
+                                "message": (child.attrib.get("message") or child.text or "").strip()[:500],
+                                "file": str(path.relative_to(root)),
+                                "module": module,
+                                "line": None,
+                            }
+                        )
+        summary["reports"].append(report)
+    return summary, findings[:50]
+
+
+def parse_coverage(root: Path) -> dict[str, Any]:
+    reports: list[dict[str, Any]] = []
+    for path in find_files(root, COVERAGE_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        if strip_ns(xml.tag) == "report":
+            counters = {}
+            for counter in xml.findall("counter"):
+                kind = str(counter.attrib.get("type", "")).lower()
+                missed = parse_int(counter.attrib.get("missed"))
+                covered = parse_int(counter.attrib.get("covered"))
+                counters[kind] = {"missed": missed, "covered": covered, "percent": percent(covered, missed)}
+            reports.append(
+                {
+                    "provider": "jacoco",
+                    "module": module_for_path(root, path),
+                    "path": str(path.relative_to(root)),
+                    "counters": counters,
+                }
+            )
+        elif strip_ns(xml.tag) == "coverage":
+            reports.append(
+                {
+                    "provider": "coverage.py",
+                    "module": module_for_path(root, path),
+                    "path": str(path.relative_to(root)),
+                    "counters": {
+                        "line": {"percent": round(float(xml.attrib.get("line-rate", "0")) * 100, 2)},
+                        "branch": {"percent": round(float(xml.attrib.get("branch-rate", "0")) * 100, 2)},
+                    },
+                }
+            )
+    return {"reports": reports}
+
+
+def parse_checkstyle(root: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for path in find_files(root, CHECKSTYLE_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        for file_node in xml.iter():
+            if strip_ns(file_node.tag) != "file":
+                continue
+            file_name = file_node.attrib.get("name", "")
+            for error in file_node:
+                if strip_ns(error.tag) != "error":
+                    continue
+                findings.append(
+                    {
+                        "tool": "checkstyle",
+                        "type": "lint",
+                        "severity": error.attrib.get("severity", "warning"),
+                        "rule_id": error.attrib.get("source", ""),
+                        "message": error.attrib.get("message", ""),
+                        "file": file_name,
+                        "module": module_for_path(root, path),
+                        "line": parse_int(error.attrib.get("line")),
+                        "column": parse_int(error.attrib.get("column")),
+                    }
+                )
+    return findings
+
+
+def parse_pmd(root: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for path in find_files(root, PMD_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        for file_node in xml.iter():
+            if strip_ns(file_node.tag) != "file":
+                continue
+            file_name = file_node.attrib.get("name", "")
+            for violation in file_node:
+                if strip_ns(violation.tag) != "violation":
+                    continue
+                findings.append(
+                    {
+                        "tool": "pmd",
+                        "type": "lint",
+                        "severity": "warning",
+                        "rule_id": violation.attrib.get("rule", ""),
+                        "message": " ".join((violation.text or "").split()),
+                        "file": file_name,
+                        "module": module_for_path(root, path),
+                        "line": parse_int(violation.attrib.get("beginline")),
+                    }
+                )
+    return findings
+
+
+def parse_spotbugs(root: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for path in find_files(root, SPOTBUGS_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        for bug in xml.iter():
+            if strip_ns(bug.tag) != "BugInstance":
+                continue
+            source_line = next((child for child in bug if strip_ns(child.tag) == "SourceLine"), None)
+            findings.append(
+                {
+                    "tool": "spotbugs",
+                    "type": "bug",
+                    "severity": "warning",
+                    "rule_id": bug.attrib.get("type", ""),
+                    "message": bug.attrib.get("message", bug.attrib.get("type", "")),
+                    "file": source_line.attrib.get("sourcepath") if source_line is not None else "",
+                    "module": module_for_path(root, path),
+                    "line": parse_int(source_line.attrib.get("start")) if source_line is not None else None,
+                }
+            )
+    return findings
+
+
+def parse_eslint(root: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for path in find_files(root, ESLINT_GLOBS):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        results = payload.get("results") if isinstance(payload, dict) else payload
+        if not isinstance(results, list):
+            continue
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            for message in result.get("messages", []):
+                findings.append(
+                    {
+                        "tool": "eslint",
+                        "type": "lint",
+                        "severity": "error" if message.get("severity") == 2 else "warning",
+                        "rule_id": message.get("ruleId"),
+                        "message": message.get("message"),
+                        "file": result.get("filePath"),
+                        "module": module_for_path(root, path),
+                        "line": message.get("line"),
+                        "column": message.get("column"),
+                    }
+                )
+    return findings
+
+
+def parse_semgrep(root: Path) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    for path in find_files(root, SEMGREP_GLOBS):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        results = payload.get("results") if isinstance(payload, dict) else []
+        if not isinstance(results, list):
+            continue
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            extra = result.get("extra", {}) if isinstance(result.get("extra"), dict) else {}
+            start = result.get("start", {}) if isinstance(result.get("start"), dict) else {}
+            findings.append(
+                {
+                    "tool": "semgrep",
+                    "type": "sast",
+                    "severity": str(extra.get("severity", "warning")).lower(),
+                    "rule_id": result.get("check_id"),
+                    "message": extra.get("message"),
+                    "file": result.get("path"),
+                    "module": module_for_path(root, path),
+                    "line": start.get("line"),
+                    "column": start.get("col"),
+                }
+            )
+    return findings
+
+
+def main() -> int:
+    args = parse_args()
+    root = root_dir()
+    detected = detect(root)
+    runs = configured_runs(root, detected, args.tail_lines) if args.run_configured else []
+    tests, test_findings = parse_junit(root)
+    findings = (
+        test_findings
+        + parse_checkstyle(root)
+        + parse_pmd(root)
+        + parse_spotbugs(root)
+        + parse_eslint(root)
+        + parse_semgrep(root)
+    )
+    coverage = parse_coverage(root)
+    skipped = [
+        {"tool": tool, "reason": "no existing project configuration detected"}
+        for tool, configured in detected.items()
+        if tool not in {"maven", "npm", "node_test", "typescript"} and not configured
+    ]
+    failed_runs = [item for item in runs if item["exit_code"] != 0]
+    status = "fail" if failed_runs or findings else "pass"
+    if not findings and not runs and not any(detected.values()):
+        status = "skipped"
+    payload = {
+        "schema_version": "project-check-summary.v1",
+        "project_root": str(root),
+        "status": status,
+        "mode": "run_configured" if args.run_configured else "parse_existing",
+        "detected": detected,
+        "runs": runs,
+        "tests": tests,
+        "coverage": coverage,
+        "findings": findings[:200],
+        "skipped": skipped,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 1 if status == "fail" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

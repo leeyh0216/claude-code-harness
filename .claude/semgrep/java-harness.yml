@@ -1,0 +1,758 @@
+rules:
+  - id: claude.java.spring.wildcard-cors
+    languages:
+      - java
+    severity: WARNING
+    message: "Wildcard CORS origin allows any website to call this endpoint. Replace '*' with explicit trusted origins."
+    metadata:
+      category: security
+      confidence: high
+      technology:
+        - spring
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @CrossOrigin(origins = "*")
+              class $CLASS { ... }
+          - pattern: |
+              @CrossOrigin(value = "*")
+              class $CLASS { ... }
+          - pattern: |
+              @CrossOrigin("*")
+              class $CLASS { ... }
+          - pattern: |
+              @CrossOrigin(origins = "*")
+              $RET $METHOD(...) { ... }
+          - pattern: |
+              @CrossOrigin(value = "*")
+              $RET $METHOD(...) { ... }
+          - pattern: |
+              @CrossOrigin("*")
+              $RET $METHOD(...) { ... }
+
+  - id: claude.java.spring.noop-password-encoder
+    languages:
+      - java
+    severity: ERROR
+    message: "NoOpPasswordEncoder stores or compares raw passwords. Use a delegating password encoder with a strong hash."
+    metadata:
+      category: security
+      confidence: high
+      technology:
+        - spring-security
+    pattern-either:
+      - pattern: NoOpPasswordEncoder.getInstance()
+      - pattern: new NoOpPasswordEncoder(...)
+
+  - id: claude.java.security.weak-message-digest
+    languages:
+      - java
+    severity: WARNING
+    message: "Weak digest algorithm is not suitable for security-sensitive hashing. Use SHA-256 or stronger, or a password-specific hash for passwords."
+    metadata:
+      category: security
+      confidence: high
+      cwe:
+        - "CWE-327"
+    patterns:
+      - pattern-either:
+          - pattern: MessageDigest.getInstance("MD5")
+          - pattern: MessageDigest.getInstance("SHA1")
+          - pattern: MessageDigest.getInstance("SHA-1")
+
+  - id: claude.java.security.object-input-stream-read-object
+    languages:
+      - java
+    severity: WARNING
+    message: "Java native deserialization can execute gadget chains. Avoid ObjectInputStream for untrusted data or enforce an allow-list ObjectInputFilter."
+    metadata:
+      category: security
+      confidence: medium
+      cwe:
+        - "CWE-502"
+    pattern: |
+      $OIS.readObject(...)
+
+  - id: claude.java.security.process-builder-shell
+    languages:
+      - java
+    severity: WARNING
+    message: "ProcessBuilder starts an external process. Avoid shell execution with user-controlled input and prefer fixed argv values."
+    metadata:
+      category: security
+      confidence: medium
+      cwe:
+        - "CWE-78"
+    pattern-either:
+      - pattern: new ProcessBuilder("sh", "-c", ...)
+      - pattern: new ProcessBuilder("bash", "-c", ...)
+      - pattern: new ProcessBuilder("cmd", "/c", ...)
+
+  - id: claude.java.spring.error-response-exception-message
+    languages:
+      - java
+    severity: WARNING
+    message: "Do not return raw exception messages in HTTP responses. Map exceptions to stable, client-safe error codes/messages."
+    metadata:
+      category: security
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-either:
+          - pattern: ResponseEntity.$STATUS(..., $E.getMessage(), ...)
+          - pattern: ResponseEntity.status(...).body($E.getMessage())
+          - pattern: ResponseEntity.badRequest().body($E.getMessage())
+          - pattern: ResponseEntity.internalServerError().body($E.getMessage())
+          - pattern: $PROBLEM.setDetail($E.getMessage())
+
+  - id: claude.java.sql.string-concat-query
+    languages:
+      - java
+    severity: WARNING
+    message: "SQL/JPQL query is built with string concatenation. Use bind parameters or a type-safe query builder."
+    metadata:
+      category: security
+      confidence: medium
+      cwe:
+        - "CWE-89"
+    pattern-either:
+      - pattern: $JDBC.query($SQL + $REST, ...)
+      - pattern: $JDBC.queryForObject($SQL + $REST, ...)
+      - pattern: $JDBC.update($SQL + $REST, ...)
+      - pattern: $EM.createQuery($SQL + $REST, ...)
+      - pattern: $EM.createNativeQuery($SQL + $REST, ...)
+
+  - id: JAVA_LOMBOK_DATA
+    languages:
+      - java
+    severity: WARNING
+    message: "Lombok @Data is not allowed. Use explicit @Getter and domain methods; avoid generated setters/toString."
+    metadata:
+      category: maintainability
+      confidence: high
+    pattern: |
+      @Data
+      class $CLASS { ... }
+
+  - id: JAVA_LOMBOK_SETTER
+    languages:
+      - java
+    severity: WARNING
+    message: "Lombok @Setter is not allowed. Use meaningful domain methods or constructor/static factory input."
+    metadata:
+      category: maintainability
+      confidence: high
+    pattern-either:
+      - pattern: |
+          @Setter
+          class $CLASS { ... }
+      - pattern: |
+          @Setter
+          $TYPE $FIELD;
+
+  - id: JAVA_TOSTRING_WHITELIST
+    languages:
+      - java
+    severity: WARNING
+    message: "@ToString must use an explicit whitelist."
+    metadata:
+      category: maintainability
+      confidence: high
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @ToString
+              class $CLASS { ... }
+          - pattern: |
+              @ToString(...)
+              class $CLASS { ... }
+      - pattern-not: |
+          @ToString(onlyExplicitlyIncluded = true)
+          class $CLASS { ... }
+
+  - id: JAVA_SETTER_METHOD
+    languages:
+      - java
+    severity: WARNING
+    message: "Setter methods are not allowed. Replace the setter with a meaningful domain method."
+    metadata:
+      category: maintainability
+      confidence: high
+    pattern: |
+      void set$NAME(...) {
+        ...
+      }
+
+  - id: JAVA_METHOD_CAMEL_CASE
+    languages:
+      - java
+    severity: WARNING
+    message: "Method names must be lowerCamelCase."
+    metadata:
+      category: maintainability
+      confidence: medium
+    patterns:
+      - pattern: |
+          $RET $METHOD(...) {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^[A-Z_].*
+
+  - id: JAVA_FIELD_NAMING
+    languages:
+      - java
+    severity: WARNING
+    message: "Field names must be lowerCamelCase."
+    metadata:
+      category: maintainability
+      confidence: medium
+    patterns:
+      - pattern-either:
+          - pattern: private $TYPE $FIELD;
+          - pattern: protected $TYPE $FIELD;
+          - pattern: public $TYPE $FIELD;
+          - pattern: private $TYPE $FIELD = ...;
+          - pattern: protected $TYPE $FIELD = ...;
+          - pattern: public $TYPE $FIELD = ...;
+      - pattern-not: private static final $TYPE $FIELD = ...;
+      - pattern-not: private static final $TYPE $FIELD;
+      - pattern-not: protected static final $TYPE $FIELD = ...;
+      - pattern-not: protected static final $TYPE $FIELD;
+      - pattern-not: public static final $TYPE $FIELD = ...;
+      - pattern-not: public static final $TYPE $FIELD;
+      - metavariable-regex:
+          metavariable: $FIELD
+          regex: ^[A-Z_].*
+
+  - id: SPRING_NO_VALUE
+    languages:
+      - java
+    severity: WARNING
+    message: "@Value is not allowed. Create a validated @ConfigurationProperties type and register it explicitly."
+    metadata:
+      category: maintainability
+      confidence: high
+      technology:
+        - spring
+    pattern-either:
+      - pattern: |
+          @Value(...)
+          $TYPE $FIELD;
+      - pattern: |
+          @Value(...)
+          $RET $METHOD(...) { ... }
+
+  - id: SPRING_NO_COMPONENT_SCAN
+    languages:
+      - java
+    severity: WARNING
+    message: "@ComponentScan is not allowed in project configuration."
+    metadata:
+      category: maintainability
+      confidence: high
+      technology:
+        - spring
+    pattern-either:
+      - pattern: |
+          @ComponentScan
+          class $CLASS { ... }
+      - pattern: |
+          @ComponentScan(...)
+          class $CLASS { ... }
+
+  - id: SPRING_NO_ENTITY_GRAPH
+    languages:
+      - java
+    severity: WARNING
+    message: "@EntityGraph is not allowed. Use explicit join fetch queries for fetch plans."
+    metadata:
+      category: maintainability
+      confidence: high
+      technology:
+        - spring-data-jpa
+    pattern-either:
+      - pattern: |
+          @EntityGraph(...)
+          $RET $METHOD(...);
+      - pattern: |
+          @EntityGraph(...)
+          $RET $METHOD(...) { ... }
+
+  - id: SPRING_CONTROLLER_TRANSACTIONAL
+    languages:
+      - java
+    severity: WARNING
+    message: "Controllers must not be transactional. Move transaction boundaries to application/command services."
+    metadata:
+      category: architecture
+      confidence: high
+      technology:
+        - spring
+    patterns:
+      - pattern-inside: |
+          @$CONTROLLER
+          class $CLASS {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $CONTROLLER
+          regex: ^(RestController|Controller)$
+      - pattern-either:
+          - pattern: |
+              @Transactional
+              $RET $METHOD(...) { ... }
+          - pattern: |
+              @Transactional(...)
+              $RET $METHOD(...) { ... }
+
+  - id: SPRING_ORCHESTRATION_TRANSACTIONAL
+    languages:
+      - java
+    severity: WARNING
+    message: "Orchestration/workflow methods must not be transactional. Delegate DB updates to transactional command methods."
+    metadata:
+      category: architecture
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-inside: |
+          class $CLASS {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $CLASS
+          regex: .*(Orchestration|Workflow).*
+      - pattern-either:
+          - pattern: |
+              @Transactional
+              $RET $METHOD(...) { ... }
+          - pattern: |
+              @Transactional(...)
+              $RET $METHOD(...) { ... }
+
+  - id: SPRING_QUERY_POSITIONAL_PARAM
+    languages:
+      - java
+    severity: WARNING
+    message: "Positional query parameters are not allowed. Use named parameters with @Param."
+    metadata:
+      category: maintainability
+      confidence: high
+      technology:
+        - spring-data-jpa
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @Query($QUERY)
+              $RET $METHOD(...);
+          - pattern: |
+              @Query($QUERY)
+              $RET $METHOD(...) { ... }
+      - metavariable-regex:
+          metavariable: $QUERY
+          regex: ^.*\?[0-9]+.*$
+
+  - id: SPRING_BULK_MUTATION_QUERY
+    languages:
+      - java
+    severity: WARNING
+    message: "Bulk update/delete query found. Prefer entity loading, domain methods, and dirty checking unless exceptional."
+    metadata:
+      category: architecture
+      confidence: high
+      technology:
+        - spring-data-jpa
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @Modifying
+              @Query($QUERY)
+              $RET $METHOD(...);
+          - pattern: |
+              @Modifying
+              @Query($QUERY)
+              $RET $METHOD(...) { ... }
+          - pattern: |
+              @Query($QUERY)
+              @Modifying
+              $RET $METHOD(...);
+          - pattern: |
+              @Query($QUERY)
+              @Modifying
+              $RET $METHOD(...) { ... }
+      - metavariable-regex:
+          metavariable: $QUERY
+          regex: (?i)^.*\b(update|delete)\b.*$
+
+  - id: SPRING_REQUEST_BOOLEAN_WRAPPER
+    languages:
+      - java
+    severity: WARNING
+    message: "Request DTOs must use Boolean, not primitive boolean."
+    metadata:
+      category: correctness
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-either:
+          - pattern: record $NAME(..., boolean $FIELD, ...) { ... }
+          - pattern: |
+              class $NAME {
+                ...
+                boolean $FIELD;
+                ...
+              }
+          - pattern: |
+              class $NAME {
+                ...
+                private boolean $FIELD;
+                ...
+              }
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: .*Request$
+
+  - id: SPRING_REQUEST_BODY_VALID
+    languages:
+      - java
+    severity: WARNING
+    message: "Request body parameter must be validated. Add @Valid to request DTO body parameters."
+    metadata:
+      category: correctness
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-inside: |
+          @$CONTROLLER
+          class $CLASS {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $CONTROLLER
+          regex: ^(RestController|Controller)$
+      - pattern: |
+          $RET $METHOD(..., @RequestBody $TYPE $BODY, ...) { ... }
+      - pattern-not: |
+          $RET $METHOD(..., @Valid @RequestBody $TYPE $BODY, ...) { ... }
+
+  - id: SPRING_HTTP_PARAM_CONSTRAINT
+    languages:
+      - java
+    severity: WARNING
+    message: "Simple path/query parameter has no validation constraint."
+    metadata:
+      category: correctness
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-inside: |
+          @$CONTROLLER
+          class $CLASS {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $CONTROLLER
+          regex: ^(RestController|Controller)$
+      - pattern-either:
+          - pattern: $RET $METHOD(..., @PathVariable String $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @RequestParam String $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @PathVariable Long $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @RequestParam Long $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @PathVariable Integer $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @RequestParam Integer $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Pattern(...) @PathVariable $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @PathVariable @Pattern(...) $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Pattern(...) @RequestParam $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @RequestParam @Pattern(...) $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Min(...) @PathVariable $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @PathVariable @Min(...) $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Min(...) @RequestParam $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @RequestParam @Min(...) $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Max(...) @PathVariable $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @PathVariable @Max(...) $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Max(...) @RequestParam $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @RequestParam @Max(...) $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Positive @PathVariable $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @PathVariable @Positive $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @Positive @RequestParam $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @RequestParam @Positive $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @NotBlank @PathVariable $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @PathVariable @NotBlank $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @NotBlank @RequestParam $TYPE $PARAM, ...) { ... }
+      - pattern-not: $RET $METHOD(..., @RequestParam @NotBlank $TYPE $PARAM, ...) { ... }
+
+  - id: SPRING_CONTROLLER_VALIDATED
+    languages:
+      - java
+    severity: WARNING
+    message: "Controller has constrained method parameters but no @Validated."
+    metadata:
+      category: correctness
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-inside: |
+          @$CONTROLLER
+          class $CLASS {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $CONTROLLER
+          regex: ^(RestController|Controller)$
+      - pattern-either:
+          - pattern: $RET $METHOD(..., @Pattern(...) @PathVariable $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @Pattern(...) @RequestParam $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @Min(...) @PathVariable $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @Min(...) @RequestParam $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @Max(...) @PathVariable $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @Max(...) @RequestParam $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @NotBlank @PathVariable $TYPE $PARAM, ...) { ... }
+          - pattern: $RET $METHOD(..., @NotBlank @RequestParam $TYPE $PARAM, ...) { ... }
+      - pattern-not-inside: |
+          @Validated
+          @$CONTROLLER
+          class $CLASS {
+            ...
+          }
+
+  - id: SPRING_CONFIG_PROPERTIES_VALIDATED
+    languages:
+      - java
+    severity: WARNING
+    message: "@ConfigurationProperties must be validated."
+    metadata:
+      category: correctness
+      confidence: medium
+      technology:
+        - spring
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @ConfigurationProperties(...)
+              class $CLASS { ... }
+          - pattern: |
+              @ConfigurationProperties(...)
+              record $CLASS(...) { ... }
+      - pattern-not: |
+          @Validated
+          @ConfigurationProperties(...)
+          class $CLASS { ... }
+      - pattern-not: |
+          @Validated
+          @ConfigurationProperties(...)
+          record $CLASS(...) { ... }
+
+  - id: SPRING_CONFIG_PROPERTY_CONSTRAINT
+    languages:
+      - java
+    severity: WARNING
+    message: "Configuration property component has no validation constraint."
+    metadata:
+      category: correctness
+      confidence: low
+      technology:
+        - spring
+    patterns:
+      - pattern-inside: |
+          @ConfigurationProperties(...)
+          record $CLASS(..., $TYPE $FIELD, ...) { ... }
+      - pattern-not-inside: |
+          @ConfigurationProperties(...)
+          record $CLASS(..., @NotNull $TYPE $FIELD, ...) { ... }
+      - pattern-not-inside: |
+          @ConfigurationProperties(...)
+          record $CLASS(..., @NotBlank $TYPE $FIELD, ...) { ... }
+      - pattern-not-inside: |
+          @ConfigurationProperties(...)
+          record $CLASS(..., @NotEmpty $TYPE $FIELD, ...) { ... }
+      - pattern-not-inside: |
+          @ConfigurationProperties(...)
+          record $CLASS(..., @Pattern(...) $TYPE $FIELD, ...) { ... }
+      - pattern-not-inside: |
+          @ConfigurationProperties(...)
+          record $CLASS(..., @Valid $TYPE $FIELD, ...) { ... }
+
+  - id: SPRING_ENTITY_LAZY_ASSOCIATION
+    languages:
+      - java
+    severity: WARNING
+    message: "JPA association must explicitly use FetchType.LAZY."
+    metadata:
+      category: performance
+      confidence: high
+      technology:
+        - jpa
+    pattern-either:
+      - pattern: |
+          @ManyToOne
+          $FIELD;
+      - pattern: |
+          @ManyToOne(fetch = FetchType.EAGER)
+          $FIELD;
+      - pattern: |
+          @OneToOne
+          $FIELD;
+      - pattern: |
+          @OneToOne(fetch = FetchType.EAGER)
+          $FIELD;
+      - pattern: |
+          @OneToMany
+          $FIELD;
+      - pattern: |
+          @OneToMany(fetch = FetchType.EAGER)
+          $FIELD;
+      - pattern: |
+          @ManyToMany
+          $FIELD;
+      - pattern: |
+          @ManyToMany(fetch = FetchType.EAGER)
+          $FIELD;
+
+  - id: JAVA_EXCEPTION_LOG_OBJECT
+    languages:
+      - java
+    severity: WARNING
+    message: "Exception logs must pass the exception object, not e.getMessage()."
+    metadata:
+      category: observability
+      confidence: high
+    pattern-either:
+      - pattern: $LOG.trace(..., $E.getMessage(), ...)
+      - pattern: $LOG.debug(..., $E.getMessage(), ...)
+      - pattern: $LOG.info(..., $E.getMessage(), ...)
+      - pattern: $LOG.warn(..., $E.getMessage(), ...)
+      - pattern: $LOG.error(..., $E.getMessage(), ...)
+
+  - id: JAVA_LOG_PARAMETERIZED
+    languages:
+      - java
+    severity: WARNING
+    message: "String concatenation in logs is not allowed. Use parameterized logging with {} placeholders."
+    metadata:
+      category: observability
+      confidence: high
+    pattern-either:
+      - pattern: $LOG.trace($MSG + $REST, ...)
+      - pattern: $LOG.debug($MSG + $REST, ...)
+      - pattern: $LOG.info($MSG + $REST, ...)
+      - pattern: $LOG.warn($MSG + $REST, ...)
+      - pattern: $LOG.error($MSG + $REST, ...)
+
+  - id: JAVA_GENERIC_RUNTIME_EXCEPTION
+    languages:
+      - java
+    severity: WARNING
+    message: "Generic RuntimeException wrapping is not allowed. Throw a domain/application exception and preserve the original cause."
+    metadata:
+      category: maintainability
+      confidence: high
+    pattern: throw new RuntimeException(...);
+
+  - id: JAVA_TEST_NO_ASSERT_KEYWORD
+    languages:
+      - java
+    severity: WARNING
+    message: "Java assert is not allowed in tests. Use JUnit/assertion-library assertions."
+    metadata:
+      category: test
+      confidence: high
+    paths:
+      include:
+        - "**/src/test/**/*.java"
+        - "**/*Test.java"
+        - "**/*Tests.java"
+    pattern: assert $EXPR;
+
+  - id: JAVA_TEST_DISPLAY_NAME
+    languages:
+      - java
+    severity: WARNING
+    message: "JUnit test method is missing @DisplayName."
+    metadata:
+      category: test
+      confidence: medium
+    paths:
+      include:
+        - "**/src/test/**/*.java"
+        - "**/*Test.java"
+        - "**/*Tests.java"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @Test
+              void $METHOD(...) { ... }
+          - pattern: |
+              @ParameterizedTest
+              void $METHOD(...) { ... }
+          - pattern: |
+              @RepeatedTest(...)
+              void $METHOD(...) { ... }
+          - pattern: |
+              @TestTemplate
+              void $METHOD(...) { ... }
+      - pattern-not: |
+          @Test
+          @DisplayName(...)
+          void $METHOD(...) { ... }
+      - pattern-not: |
+          @ParameterizedTest
+          @DisplayName(...)
+          void $METHOD(...) { ... }
+      - pattern-not: |
+          @RepeatedTest(...)
+          @DisplayName(...)
+          void $METHOD(...) { ... }
+      - pattern-not: |
+          @TestTemplate
+          @DisplayName(...)
+          void $METHOD(...) { ... }
+
+  - id: JAVA_TEST_MISSING_TEST_ANNOTATION
+    languages:
+      - java
+    severity: WARNING
+    message: "Test-looking method is missing a JUnit test annotation."
+    metadata:
+      category: test
+      confidence: low
+    paths:
+      include:
+        - "**/src/test/**/*.java"
+        - "**/*Test.java"
+        - "**/*Tests.java"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              void test$NAME(...) { ... }
+          - pattern: |
+              void $METHOD(...) {
+                ...
+                assert $EXPR;
+                ...
+              }
+          - pattern: |
+              void $METHOD(...) {
+                ...
+                assertThat(...);
+                ...
+              }
+      - pattern-not: |
+          @Test
+          void $METHOD(...) { ... }
+      - pattern-not: |
+          @ParameterizedTest
+          void $METHOD(...) { ... }
+      - pattern-not: |
+          @RepeatedTest(...)
+          void $METHOD(...) { ... }
+      - pattern-not: |
+          @TestTemplate
+          void $METHOD(...) { ... }

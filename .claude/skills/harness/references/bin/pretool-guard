@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse guard for high-risk Bash commands.
+
+The hook reads Claude Code JSON from stdin. It prints structured JSON only
+when it blocks a command; allowed commands are silent to save context.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from typing import Any
+
+
+RAW_ARTIFACT_RE = re.compile(
+    r"(^|[\s;&|()])"
+    r"(cat|less|more|tail|head|sed|open|code|vim|vi|nano|bat)\b"
+    r"[^\n]*"
+    r"(target/(surefire-reports|failsafe-reports)|build/test-results|build/reports/tests|"
+    r"TEST-[^/\s;|&()]*\.xml|junit[^/\s;|&()]*\.xml|"
+    r"jacoco[^/\s;|&()]*\.xml|checkstyle-result\.xml|pmd\.xml|spotbugs[^/\s;|&()]*\.xml|"
+    r"eslint[^/\s;|&()]*\.json|semgrep[^/\s;|&()]*\.json|"
+    r"\.log\b|[A-Za-z0-9_.-]+\.log\b)"
+)
+
+ALLOW_RAW_ARTIFACT_RE = re.compile(r"\b(test-summary|project-check-summary)\b")
+
+
+BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("GIT_RESET_HARD", re.compile(r"\bgit\s+reset\s+--hard\b"), "Do not discard worktree changes."),
+    ("GIT_CHECKOUT_PATH", re.compile(r"\bgit\s+checkout\s+--\s+"), "Do not revert files without explicit user approval."),
+    ("GIT_CLEAN_FORCE", re.compile(r"\bgit\s+clean\s+-[^\n]*f"), "Do not delete untracked files without explicit user approval."),
+    ("GIT_FORCE_PUSH", re.compile(r"\bgit\s+push\b[^\n]*(--force|--force-with-lease|-f)\b"), "Force push requires explicit user approval."),
+    ("RAW_GH_API", re.compile(r"\bgh\s+api\b"), "Use harness wrappers for GitHub API operations."),
+    ("OLD_HARNESS_BIN", re.compile(r"\.claude/harness/bin/"), "Use ~/.claude/skills/*/references/bin paths."),
+)
+
+
+def payload() -> dict[str, Any]:
+    try:
+        return json.load(sys.stdin)
+    except json.JSONDecodeError:
+        return {}
+
+
+def command_from_payload(value: dict[str, Any]) -> str:
+    tool_input = value.get("tool_input") or {}
+    if isinstance(tool_input, dict):
+        command = tool_input.get("command")
+        return command if isinstance(command, str) else ""
+    return tool_input if isinstance(tool_input, str) else ""
+
+
+def block(rule_id: str, reason: str, command: str) -> int:
+    output = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": f"{rule_id}: {reason}",
+        },
+        "schema_version": "claude-harness-hook.v1",
+        "status": "blocked",
+        "rule_id": rule_id,
+        "reason": reason,
+        "command": command,
+    }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 2
+
+
+def main() -> int:
+    command = command_from_payload(payload())
+    if not command:
+        return 0
+    for rule_id, pattern, reason in BLOCK_PATTERNS:
+        if pattern.search(command):
+            return block(rule_id, reason, command)
+    if RAW_ARTIFACT_RE.search(command) and not ALLOW_RAW_ARTIFACT_RE.search(command):
+        return block(
+            "RAW_CHECK_ARTIFACT_READ",
+            "Use test-summary or project-check-summary instead of reading raw XML/log artifacts.",
+            command,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

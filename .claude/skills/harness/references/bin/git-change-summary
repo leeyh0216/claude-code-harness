@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Emit a JSON summary of the current git worktree."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+
+def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+
+def repo_root() -> Path | None:
+    completed = run(["git", "rev-parse", "--show-toplevel"])
+    if completed.returncode != 0:
+        return None
+    return Path(completed.stdout.strip())
+
+
+def branch() -> dict[str, str | None]:
+    name = run(["git", "branch", "--show-current"]).stdout.strip() or None
+    head = run(["git", "rev-parse", "--short", "HEAD"]).stdout.strip() or None
+    upstream = run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    return {"name": name, "head": head, "upstream": upstream.stdout.strip() if upstream.returncode == 0 else None}
+
+
+def parse_porcelain() -> dict[str, list[dict[str, str]]]:
+    completed = run(["git", "--no-optional-locks", "status", "--porcelain=v1", "-z"])
+    buckets = {"staged": [], "unstaged": [], "untracked": [], "renamed": [], "unmerged": []}
+    if completed.returncode != 0:
+        return buckets
+    items = completed.stdout.split("\0")
+    idx = 0
+    while idx < len(items):
+        item = items[idx]
+        idx += 1
+        if not item:
+            continue
+        code = item[:2]
+        path = item[3:]
+        if code == "??":
+            buckets["untracked"].append({"path": path, "status": code})
+            continue
+        if "U" in code or code in {"AA", "DD"}:
+            buckets["unmerged"].append({"path": path, "status": code})
+        if code[0] != " ":
+            buckets["staged"].append({"path": path, "status": code[0]})
+        if code[1] != " ":
+            buckets["unstaged"].append({"path": path, "status": code[1]})
+        if code[0] in {"R", "C"} and idx < len(items):
+            old = items[idx]
+            idx += 1
+            buckets["renamed"].append({"path": path, "old_path": old, "status": code[0]})
+    return buckets
+
+
+def changed_names(args: list[str]) -> list[dict[str, str]]:
+    completed = run(args)
+    rows: list[dict[str, str]] = []
+    if completed.returncode != 0:
+        return rows
+    for line in completed.stdout.splitlines():
+        parts = line.split("\t")
+        if not parts:
+            continue
+        row = {"status": parts[0], "path": parts[-1]}
+        if len(parts) > 2:
+            row["old_path"] = parts[1]
+        rows.append(row)
+    return rows
+
+
+def main() -> int:
+    root = repo_root()
+    if root is None:
+        print(json.dumps({"schema_version": "git-change-summary.v1", "status": "not_git_repo"}, indent=2))
+        return 2
+    status = parse_porcelain()
+    payload = {
+        "schema_version": "git-change-summary.v1",
+        "status": "ok",
+        "root": str(root),
+        "branch": branch(),
+        "worktree": status,
+        "diff": {
+            "unstaged": changed_names(["git", "diff", "--name-status"]),
+            "staged": changed_names(["git", "diff", "--cached", "--name-status"]),
+            "head": changed_names(["git", "diff", "--name-status", "HEAD"]),
+        },
+        "summary": {
+            "staged": len(status["staged"]),
+            "unstaged": len(status["unstaged"]),
+            "untracked": len(status["untracked"]),
+            "unmerged": len(status["unmerged"]),
+        },
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

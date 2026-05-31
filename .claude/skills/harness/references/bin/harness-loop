@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Run a command repeatedly and emit a compact JSON result."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run a command N times and summarize results as JSON.")
+    parser.add_argument("--max", type=int, default=10, help="Number of runs.")
+    parser.add_argument("--cwd", default=".", help="Working directory.")
+    parser.add_argument("--tail-lines", type=int, default=40, help="Tail lines from the first failure.")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command after --.")
+    return parser.parse_args()
+
+
+def normalized(command: list[str]) -> list[str]:
+    return command[1:] if command and command[0] == "--" else command
+
+
+def tail(text: str, count: int) -> list[str]:
+    lines = text.splitlines()
+    return lines[-count:] if len(lines) > count else lines
+
+
+def main() -> int:
+    args = parse_args()
+    command = normalized(args.command)
+    started = time.monotonic()
+    failures: list[dict[str, object]] = []
+    if not command:
+        print(json.dumps({"schema_version": "harness-loop.v1", "status": "fail", "error": "missing command"}))
+        return 2
+
+    cwd = Path(args.cwd).resolve()
+    for idx in range(1, args.max + 1):
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if completed.returncode != 0:
+            failures.append(
+                {
+                    "run": idx,
+                    "exit_code": completed.returncode,
+                    "output_tail": tail(completed.stdout + "\n" + completed.stderr, args.tail_lines),
+                }
+            )
+            break
+
+    payload = {
+        "schema_version": "harness-loop.v1",
+        "command": " ".join(shlex.quote(part) for part in command),
+        "cwd": str(cwd),
+        "requested_runs": args.max,
+        "completed_runs": failures[0]["run"] if failures else args.max,
+        "status": "fail" if failures else "pass",
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "failures": failures,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

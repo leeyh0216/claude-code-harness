@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Append a structured harness learning record to JSONL."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Record a harness learning item as JSONL.")
+    parser.add_argument("--type", required=True, help="failure|improvement|decision|verification")
+    parser.add_argument("--summary", required=True)
+    parser.add_argument("--cause", default="")
+    parser.add_argument("--fix", default="")
+    parser.add_argument("--evidence", action="append", default=[])
+    parser.add_argument("--file", action="append", default=[])
+    parser.add_argument("--print-path", action="store_true")
+    return parser.parse_args()
+
+
+def harness_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_HARNESS_DIR") or Path.home() / ".claude").expanduser().resolve()
+
+
+def main() -> int:
+    args = parse_args()
+    path = harness_dir() / "harness" / "state" / "learning.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema_version": "harness-learning.v1",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "type": args.type,
+        "summary": args.summary,
+        "cause": args.cause,
+        "fix": args.fix,
+        "evidence": args.evidence,
+        "files": args.file,
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    payload = {"schema_version": "harness-record.v1", "status": "ok", "path": str(path)}
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

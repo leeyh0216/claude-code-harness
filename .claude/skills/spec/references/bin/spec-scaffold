@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Create a single-file KEP/RFC-style spec scaffold."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+
+def next_payload(title: str, docs_dir: str, slug: str | None, aspect: str) -> dict:
+    command = [
+        sys.executable,
+        str(Path(__file__).with_name("spec-next-number")),
+        title,
+        "--docs-dir",
+        docs_dir,
+        "--aspect",
+        aspect,
+        "--json",
+    ]
+    if slug:
+        command.extend(["--slug", slug])
+    completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True)
+    return json.loads(completed.stdout)
+
+
+def template(title: str, number: str, aspect: str, related: list[str]) -> str:
+    today = date.today().isoformat()
+    related_lines = "\n".join(f"- {item}" for item in related) if related else "- None"
+    return f"""---
+spec: "{number}"
+aspect: "{aspect}"
+title: "{title}"
+status: draft
+created: {today}
+updated: {today}
+source_of_truth: true
+ambiguity_percent: 100
+---
+
+# {title}
+
+## Summary
+
+TBD: 3-4 sentences describing the problem or intended change.
+
+## Related Specs
+
+{related_lines}
+
+## Goals
+
+- [ ] TBD
+
+## Non Goals
+
+- [ ] TBD
+
+## Success Criteria
+
+### Functional
+
+- [ ] TBD
+
+### Quality / Operations
+
+- [ ] TBD
+
+### Verification
+
+- [ ] TBD
+
+## Users / Stakeholders
+
+- TBD
+
+## Requirements
+
+### Functional Requirements
+
+- [ ] TBD
+
+### Constraints
+
+- [ ] TBD
+
+### Error Handling
+
+- [ ] TBD
+
+## Design Details
+
+### Decision Drivers
+
+- TBD
+
+### Proposal
+
+TBD
+
+### Alternatives Considered
+
+| Option | Benefit | Cost | Decision |
+|---|---|---|---|
+| TBD | TBD | TBD | TBD |
+
+### Trade-offs / Drawbacks
+
+- TBD
+
+## User Scenarios
+
+### UI Scenario
+
+TBD
+
+### API Scenario
+
+TBD: call order, request/response flow, expected errors.
+
+## REST API
+
+TBD: endpoints, methods, request/response DTOs, status codes, RFC 9457 problem details.
+
+## Domain Model
+
+TBD: entities, value objects, invariants, state transitions.
+
+## DB Schema
+
+TBD: tables, columns, constraints, indexes, migration, backfill, retention.
+
+## Interface / Port
+
+TBD: external contracts, ports, adapters, service boundaries.
+
+## Message Definition
+
+TBD: events, commands, topics, schemas, ordering, idempotency.
+
+## Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant API
+    participant Service
+    User->>API: TBD
+    API->>Service: TBD
+```
+
+## Class Diagram
+
+```mermaid
+classDiagram
+    class TBD
+```
+
+## Rollout / Migration / Rollback
+
+- [ ] TBD
+
+## Observability
+
+- [ ] TBD
+
+## Test Plan
+
+- [ ] TBD
+
+## Tasks
+
+- [ ] TBD
+
+## Open Questions
+
+- [ ] TBD
+
+## Ambiguity Ledger
+
+Current ambiguity: 100%
+
+| Category | Unknowns | Decision |
+|---|---|---|
+| Scope | TBD | TBD |
+| Interface | TBD | TBD |
+| Data | TBD | TBD |
+| Verification | TBD | TBD |
+
+## Decision Log
+
+| Date | Decision | Reason | Trade-off |
+|---|---|---|---|
+| {today} | Draft created | TBD | TBD |
+"""
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Create a spec scaffold.")
+    parser.add_argument("title")
+    parser.add_argument("--docs-dir", default="docs/specs")
+    parser.add_argument("--aspect", default="be")
+    parser.add_argument("--path")
+    parser.add_argument("--slug")
+    parser.add_argument("--related", action="append", default=[])
+    parser.add_argument("--force", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    payload = next_payload(args.title, args.docs_dir, args.slug, args.aspect)
+    path = Path(args.path) if args.path else Path(str(payload["path"]))
+    if path.exists() and not args.force:
+        raise SystemExit(f"spec already exists: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    number = path.name.split("-", 1)[0]
+    aspect = "fe" if int(number) >= 500 else "be"
+    path.write_text(template(args.title, number, aspect, args.related), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "schema_version": "spec-scaffold.v1",
+                "status": "created",
+                "path": str(path),
+                "number": number,
+                "aspect": aspect,
+                "policy": "BE specs use 001-499, FE specs use 500-999. Split BE and FE specs when both are implemented.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

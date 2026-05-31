@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Create and reply to GitHub PR line comments through gh.
+
+This hides GitHub review-comment API details from skills. The harness stays
+dependency-free and uses only Python stdlib plus the user's authenticated `gh`.
+
+Usage:
+  gh-pr-inline-comment list <pr>
+  gh-pr-inline-comment comment <pr> --path src/File.java --line 42 --body-file comment.md
+  gh-pr-inline-comment reply <pr> <comment-id> --body-file reply.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def run_json(command: list[str]) -> Any:
+    completed = subprocess.run(
+        command,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise SystemExit(compact(completed.stderr) or f"command failed: {' '.join(command)}")
+    if not completed.stdout.strip():
+        return None
+    return json.loads(completed.stdout)
+
+
+def run_text(command: list[str]) -> str:
+    completed = subprocess.run(
+        command,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise SystemExit(compact(completed.stderr) or f"command failed: {' '.join(command)}")
+    return completed.stdout
+
+
+def compact(value: str) -> str:
+    return " ".join(value.strip().split())[:600]
+
+
+def body_file_arg(path: str) -> str:
+    body_path = Path(path)
+    if not body_path.exists():
+        raise SystemExit(f"body file not found: {path}")
+    return f"body=@{path}"
+
+
+def pr_info(pr: str) -> tuple[int, str]:
+    payload = run_json(["gh", "pr", "view", pr, "--json", "number,headRefOid"])
+    return int(payload["number"]), str(payload["headRefOid"])
+
+
+def list_comments(pr: str) -> int:
+    number, _ = pr_info(pr)
+    payload = run_json(["gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{number}/comments", "--paginate"])
+    comments = payload if isinstance(payload, list) else []
+    rows: list[dict[str, Any]] = []
+    for item in comments:
+        rows.append(
+            {
+                "id": item.get("id"),
+                "reply_to_id": item.get("in_reply_to_id"),
+                "path": item.get("path"),
+                "line": item.get("line") or item.get("original_line"),
+                "side": item.get("side"),
+                "user": (item.get("user") or {}).get("login"),
+                "url": item.get("html_url"),
+                "body": item.get("body"),
+            }
+        )
+    print(
+        json.dumps(
+            {
+                "schema_version": "gh-pr-inline-comment.v1",
+                "status": "ok",
+                "action": "list",
+                "pr": number,
+                "comments": rows,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def create_comment(pr: str, path: str, line: int, side: str, body_file: str) -> int:
+    number, head_sha = pr_info(pr)
+    payload = run_json(
+        [
+            "gh",
+            "api",
+            "-X",
+            "POST",
+            f"repos/{{owner}}/{{repo}}/pulls/{number}/comments",
+            "-F",
+            body_file_arg(body_file),
+            "-F",
+            f"commit_id={head_sha}",
+            "-F",
+            f"path={path}",
+            "-F",
+            f"line={line}",
+            "-F",
+            f"side={side}",
+        ]
+    )
+    print(
+        json.dumps(
+            {
+                "schema_version": "gh-pr-inline-comment.v1",
+                "status": "ok",
+                "action": "comment",
+                "id": payload.get("id"),
+                "url": payload.get("html_url"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def reply(pr: str, comment_id: str, body_file: str) -> int:
+    number, _ = pr_info(pr)
+    payload = run_json(
+        [
+            "gh",
+            "api",
+            "-X",
+            "POST",
+            f"repos/{{owner}}/{{repo}}/pulls/{number}/comments/{comment_id}/replies",
+            "-F",
+            body_file_arg(body_file),
+        ]
+    )
+    print(
+        json.dumps(
+            {
+                "schema_version": "gh-pr-inline-comment.v1",
+                "status": "ok",
+                "action": "reply",
+                "id": payload.get("id"),
+                "url": payload.get("html_url"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Manage GitHub PR inline comments via gh.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = subparsers.add_parser("list")
+    list_parser.add_argument("pr")
+
+    comment_parser = subparsers.add_parser("comment")
+    comment_parser.add_argument("pr")
+    comment_parser.add_argument("--path", required=True)
+    comment_parser.add_argument("--line", required=True, type=int)
+    comment_parser.add_argument("--side", default="RIGHT", choices=["LEFT", "RIGHT"])
+    comment_parser.add_argument("--body-file", required=True)
+
+    reply_parser = subparsers.add_parser("reply")
+    reply_parser.add_argument("pr")
+    reply_parser.add_argument("comment_id")
+    reply_parser.add_argument("--body-file", required=True)
+
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.command == "list":
+        return list_comments(args.pr)
+    if args.command == "comment":
+        return create_comment(args.pr, args.path, args.line, args.side, args.body_file)
+    if args.command == "reply":
+        return reply(args.pr, args.comment_id, args.body_file)
+    raise SystemExit(f"unknown command: {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

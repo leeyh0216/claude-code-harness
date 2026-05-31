@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Parse coverage reports already produced by project tools."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+from xml.etree import ElementTree
+
+
+DEFAULT_GLOBS = (
+    "target/site/jacoco/jacoco.xml",
+    "target/site/jacoco-aggregate/jacoco.xml",
+    "**/target/site/jacoco/jacoco.xml",
+    "**/target/site/jacoco-aggregate/jacoco.xml",
+    "coverage.xml",
+    "**/coverage.xml",
+)
+JUNIT_GLOBS = (
+    "target/surefire-reports/TEST-*.xml",
+    "target/failsafe-reports/TEST-*.xml",
+    "build/test-results/test/TEST-*.xml",
+    "**/target/surefire-reports/TEST-*.xml",
+    "**/target/failsafe-reports/TEST-*.xml",
+    "**/build/test-results/test/TEST-*.xml",
+)
+CHECKSTYLE_GLOBS = ("target/checkstyle-result.xml", "**/target/checkstyle-result.xml")
+PMD_GLOBS = ("target/pmd.xml", "target/site/pmd.xml", "**/target/pmd.xml", "**/target/site/pmd.xml")
+SPOTBUGS_GLOBS = (
+    "target/spotbugsXml.xml",
+    "target/site/spotbugs.xml",
+    "**/target/spotbugsXml.xml",
+    "**/target/site/spotbugs.xml",
+)
+ESLINT_GLOBS = (".tmp/eslint*.json", "reports/eslint*.json", "eslint*.json", "**/eslint*.json")
+SEMGREP_GLOBS = (".tmp/semgrep*.json", "reports/semgrep*.json", "semgrep*.json", "**/semgrep*.json")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Summarize JaCoCo/coverage.py XML reports as JSON.")
+    parser.add_argument("--report", action="append", default=[])
+    parser.add_argument("--allow-missing", action="store_true")
+    return parser.parse_args()
+
+
+def root_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+
+
+def percent(covered: int, missed: int) -> float | None:
+    total = covered + missed
+    return None if total == 0 else round((covered / total) * 100, 2)
+
+
+def find_reports(root: Path, patterns: list[str] | tuple[str, ...]) -> list[Path]:
+    paths: set[Path] = set()
+    for pattern in patterns or list(DEFAULT_GLOBS):
+        raw = Path(pattern)
+        matches = list(raw.parent.glob(raw.name)) if raw.is_absolute() else list(root.glob(pattern))
+        paths.update(path.resolve() for path in matches if path.is_file())
+    return sorted(paths)
+
+
+def strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_int(value: str | int | None) -> int:
+    try:
+        return int(float(str(value or "0")))
+    except ValueError:
+        return 0
+
+
+def parse_jacoco(path: Path) -> dict[str, object] | None:
+    try:
+        xml = ElementTree.parse(path).getroot()
+    except ElementTree.ParseError:
+        return None
+    if strip_ns(xml.tag) != "report":
+        return None
+    counters: dict[str, dict[str, object]] = {}
+    for counter in xml.findall("counter"):
+        kind = str(counter.attrib.get("type", "")).lower()
+        missed = parse_int(counter.attrib.get("missed"))
+        covered = parse_int(counter.attrib.get("covered"))
+        counters[kind] = {"missed": missed, "covered": covered, "percent": percent(covered, missed)}
+    return {"provider": "jacoco", "path": str(path), "counters": counters}
+
+
+def parse_coverage_py(path: Path) -> dict[str, object] | None:
+    try:
+        xml = ElementTree.parse(path).getroot()
+    except ElementTree.ParseError:
+        return None
+    if strip_ns(xml.tag) != "coverage":
+        return None
+    line_rate = float(xml.attrib.get("line-rate", "0") or 0)
+    branch_rate = float(xml.attrib.get("branch-rate", "0") or 0)
+    return {
+        "provider": "coverage.py",
+        "path": str(path),
+        "counters": {
+            "line": {"percent": round(line_rate * 100, 2), "covered": None, "missed": None},
+            "branch": {"percent": round(branch_rate * 100, 2), "covered": None, "missed": None},
+        },
+    }
+
+
+def parse_junit(root: Path) -> dict[str, object]:
+    summary = {"total": 0, "failures": 0, "errors": 0, "skipped": 0}
+    files: list[str] = []
+    for path in find_reports(root, JUNIT_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        files.append(str(path.relative_to(root)))
+        suites = [xml] if strip_ns(xml.tag) == "testsuite" else [item for item in xml.iter() if strip_ns(item.tag) == "testsuite"]
+        for suite in suites:
+            summary["total"] += parse_int(suite.attrib.get("tests"))
+            summary["failures"] += parse_int(suite.attrib.get("failures"))
+            summary["errors"] += parse_int(suite.attrib.get("errors"))
+            summary["skipped"] += parse_int(suite.attrib.get("skipped"))
+    return {"provider": "surefire", "files": files, "summary": summary}
+
+
+def parse_checkstyle(root: Path) -> list[dict[str, object]]:
+    findings: list[dict[str, object]] = []
+    for path in find_reports(root, CHECKSTYLE_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        for file_node in xml.iter():
+            if strip_ns(file_node.tag) != "file":
+                continue
+            for error in file_node:
+                if strip_ns(error.tag) != "error":
+                    continue
+                findings.append(
+                    {
+                        "tool": "checkstyle",
+                        "severity": error.attrib.get("severity", "warning"),
+                        "rule_id": error.attrib.get("source", ""),
+                        "message": error.attrib.get("message", ""),
+                        "file": file_node.attrib.get("name", ""),
+                        "line": parse_int(error.attrib.get("line")),
+                        "column": parse_int(error.attrib.get("column")),
+                    }
+                )
+    return findings
+
+
+def parse_pmd(root: Path) -> list[dict[str, object]]:
+    findings: list[dict[str, object]] = []
+    for path in find_reports(root, PMD_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        for file_node in xml.iter():
+            if strip_ns(file_node.tag) != "file":
+                continue
+            for violation in file_node:
+                if strip_ns(violation.tag) != "violation":
+                    continue
+                findings.append(
+                    {
+                        "tool": "pmd",
+                        "severity": "warning",
+                        "rule_id": violation.attrib.get("rule", ""),
+                        "message": " ".join((violation.text or "").split()),
+                        "file": file_node.attrib.get("name", ""),
+                        "line": parse_int(violation.attrib.get("beginline")),
+                    }
+                )
+    return findings
+
+
+def parse_spotbugs(root: Path) -> list[dict[str, object]]:
+    findings: list[dict[str, object]] = []
+    for path in find_reports(root, SPOTBUGS_GLOBS):
+        try:
+            xml = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        for bug in xml.iter():
+            if strip_ns(bug.tag) != "BugInstance":
+                continue
+            source_line = next((child for child in bug if strip_ns(child.tag) == "SourceLine"), None)
+            findings.append(
+                {
+                    "tool": "spotbugs",
+                    "severity": "warning",
+                    "rule_id": bug.attrib.get("type", ""),
+                    "message": bug.attrib.get("message", bug.attrib.get("type", "")),
+                    "file": source_line.attrib.get("sourcepath") if source_line is not None else "",
+                    "line": parse_int(source_line.attrib.get("start")) if source_line is not None else None,
+                }
+            )
+    return findings
+
+
+def parse_eslint(root: Path) -> list[dict[str, object]]:
+    findings: list[dict[str, object]] = []
+    for path in find_reports(root, ESLINT_GLOBS):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        results = payload.get("results") if isinstance(payload, dict) else payload
+        if not isinstance(results, list):
+            continue
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            for message in result.get("messages", []):
+                findings.append(
+                    {
+                        "tool": "eslint",
+                        "severity": "error" if message.get("severity") == 2 else "warning",
+                        "rule_id": message.get("ruleId"),
+                        "message": message.get("message"),
+                        "file": result.get("filePath"),
+                        "line": message.get("line"),
+                        "column": message.get("column"),
+                    }
+                )
+    return findings
+
+
+def parse_semgrep(root: Path) -> list[dict[str, object]]:
+    findings: list[dict[str, object]] = []
+    for path in find_reports(root, SEMGREP_GLOBS):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        results = payload.get("results") if isinstance(payload, dict) else []
+        for result in results if isinstance(results, list) else []:
+            extra = result.get("extra", {}) if isinstance(result, dict) else {}
+            start = result.get("start", {}) if isinstance(result, dict) else {}
+            findings.append(
+                {
+                    "tool": "semgrep",
+                    "severity": str(extra.get("severity", "warning")).lower(),
+                    "rule_id": result.get("check_id"),
+                    "message": extra.get("message"),
+                    "file": result.get("path"),
+                    "line": start.get("line"),
+                    "column": start.get("col"),
+                }
+            )
+    return findings
+
+
+def main() -> int:
+    args = parse_args()
+    root = root_dir()
+    reports = []
+    for path in find_reports(root, args.report):
+        parsed = parse_jacoco(path) or parse_coverage_py(path)
+        if parsed:
+            try:
+                parsed["path"] = str(Path(str(parsed["path"])).relative_to(root))
+            except ValueError:
+                pass
+            reports.append(parsed)
+    tests = parse_junit(root)
+    findings = (
+        parse_checkstyle(root)
+        + parse_pmd(root)
+        + parse_spotbugs(root)
+        + parse_eslint(root)
+        + parse_semgrep(root)
+    )[:200]
+    has_any_artifact = bool(reports or tests["files"] or findings)
+    payload = {
+        "schema_version": "coverage-summary.v1",
+        "status": "ok" if has_any_artifact else "missing",
+        "reports": reports,
+        "tests": tests,
+        "findings": findings,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if has_any_artifact or args.allow_missing else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

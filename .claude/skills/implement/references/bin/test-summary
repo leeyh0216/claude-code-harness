@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Run tests and emit a compact JSON summary.
+
+Usage:
+  .claude/skills/implement/references/bin/test-summary -- mvn test
+  .claude/skills/implement/references/bin/test-summary -- pytest --junitxml=.tmp/test-results/pytest.xml
+  .claude/skills/implement/references/bin/test-summary -- npm test -- --runInBand
+
+The script parses JUnit XML reports when available and falls back to command
+exit code plus a short output tail.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Iterable
+from xml.etree import ElementTree
+
+
+DEFAULT_REPORT_GLOBS = (
+    "target/surefire-reports/TEST-*.xml",
+    "target/failsafe-reports/TEST-*.xml",
+    "**/target/surefire-reports/TEST-*.xml",
+    "**/target/failsafe-reports/TEST-*.xml",
+    ".tmp/test-results/**/*.xml",
+    "test-results/**/*.xml",
+    "reports/**/*.xml",
+    "junit*.xml",
+)
+
+
+@dataclass
+class Failure:
+    test: str
+    suite: str
+    type: str
+    message: str
+    file: str | None = None
+    line: int | None = None
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run tests and summarize JUnit XML.")
+    parser.add_argument("--report", action="append", default=[], help="JUnit XML file or glob to parse.")
+    parser.add_argument("--tail-lines", type=int, default=80, help="Fallback stdout/stderr tail line count.")
+    parser.add_argument("--output", help="Write JSON summary to this file.")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command after --.")
+    return parser.parse_args()
+
+
+def project_root() -> Path:
+    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+
+
+def normalize_command(command: list[str]) -> list[str]:
+    if command and command[0] == "--":
+        return command[1:]
+    return command
+
+
+def run_command(command: list[str], root: Path) -> tuple[int, float, str, str]:
+    started = time.monotonic()
+    if not command:
+        return 2, 0.0, "", "No test command provided."
+    completed = subprocess.run(
+        command,
+        cwd=root,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    duration = time.monotonic() - started
+    return completed.returncode, duration, completed.stdout, completed.stderr
+
+
+def report_paths(root: Path, explicit_reports: list[str]) -> list[Path]:
+    patterns = explicit_reports or list(DEFAULT_REPORT_GLOBS)
+    paths: set[Path] = set()
+    for pattern in patterns:
+        raw = Path(pattern)
+        if raw.is_absolute():
+            matches = list(raw.parent.glob(raw.name))
+        else:
+            matches = list(root.glob(pattern))
+        for match in matches:
+            if match.is_file() and match.suffix.lower() == ".xml":
+                paths.add(match.resolve())
+    return sorted(paths)
+
+
+def parse_int(value: str | None) -> int:
+    if value is None or value == "":
+        return 0
+    try:
+        return int(float(value))
+    except ValueError:
+        return 0
+
+
+def parse_float(value: str | None) -> float:
+    if value is None or value == "":
+        return 0.0
+    try:
+        return float(value)
+    except ValueError:
+        return 0.0
+
+
+def iter_test_suites(root: ElementTree.Element) -> Iterable[ElementTree.Element]:
+    if strip_ns(root.tag) == "testsuite":
+        yield root
+    for suite in root.iter():
+        if suite is not root and strip_ns(suite.tag) == "testsuite":
+            yield suite
+
+
+def strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def first_text(element: ElementTree.Element) -> str:
+    text = element.text or ""
+    return " ".join(text.strip().split())
+
+
+def failure_location(text: str) -> tuple[str | None, int | None]:
+    match = re.search(r"\(([^():]+\.java):(\d+)\)", text)
+    if not match:
+        match = re.search(r'File "([^"]+\.py)", line (\d+)', text)
+    if not match:
+        return None, None
+    return match.group(1), parse_int(match.group(2))
+
+
+def parse_junit_reports(paths: list[Path]) -> dict:
+    total = failures = errors = skipped = 0
+    duration = 0.0
+    parsed_files: list[str] = []
+    failure_items: list[Failure] = []
+
+    for path in paths:
+        try:
+            root = ElementTree.parse(path).getroot()
+        except ElementTree.ParseError:
+            continue
+        parsed_files.append(str(path))
+
+        for suite in iter_test_suites(root):
+            suite_name = suite.attrib.get("name", "")
+            total += parse_int(suite.attrib.get("tests"))
+            failures += parse_int(suite.attrib.get("failures"))
+            errors += parse_int(suite.attrib.get("errors"))
+            skipped += parse_int(suite.attrib.get("skipped"))
+            duration += parse_float(suite.attrib.get("time"))
+
+            for testcase in suite:
+                if strip_ns(testcase.tag) != "testcase":
+                    continue
+                testcase_name = testcase.attrib.get("name", "")
+                classname = testcase.attrib.get("classname", "")
+                test_name = f"{classname}.{testcase_name}" if classname else testcase_name
+                for child in testcase:
+                    child_tag = strip_ns(child.tag)
+                    if child_tag not in {"failure", "error"}:
+                        continue
+                    raw_message = child.attrib.get("message") or first_text(child)
+                    file_name, line_no = failure_location(first_text(child) or raw_message)
+                    failure_items.append(
+                        Failure(
+                            test=test_name,
+                            suite=suite_name,
+                            type=child_tag,
+                            message=" ".join(raw_message.split())[:600],
+                            file=file_name,
+                            line=line_no,
+                        )
+                    )
+
+    passed = max(total - failures - errors - skipped, 0)
+    return {
+        "parsed_files": parsed_files,
+        "summary": {
+            "total": total,
+            "passed": passed,
+            "failed": failures,
+            "errors": errors,
+            "skipped": skipped,
+            "duration_seconds": round(duration, 3),
+        },
+        "failures": [asdict(item) for item in failure_items[:20]],
+    }
+
+
+def tail(text: str, line_count: int) -> list[str]:
+    lines = text.splitlines()
+    return lines[-line_count:] if len(lines) > line_count else lines
+
+
+def infer_runner(command: list[str]) -> str:
+    joined = " ".join(command)
+    if "mvn" in command[:1] or " mvn " in f" {joined} ":
+        return "maven"
+    if "gradle" in joined:
+        return "gradle"
+    if "pytest" in joined:
+        return "pytest"
+    if "vitest" in joined:
+        return "vitest"
+    if "jest" in joined:
+        return "jest"
+    if "npm" in command[:1] or "pnpm" in command[:1] or "yarn" in command[:1]:
+        return "node"
+    return "unknown"
+
+
+def build_result(
+    command: list[str],
+    exit_code: int,
+    command_duration: float,
+    stdout: str,
+    stderr: str,
+    reports: dict,
+    tail_lines: int,
+) -> dict:
+    report_summary = reports["summary"]
+    has_reports = bool(reports["parsed_files"])
+    success = exit_code == 0 and (not has_reports or (report_summary["failed"] == 0 and report_summary["errors"] == 0))
+
+    result = {
+        "schema_version": "test-summary.v1",
+        "status": "pass" if success else "fail",
+        "command": " ".join(shlex.quote(part) for part in command),
+        "runner": infer_runner(command),
+        "success": success,
+        "exit_code": exit_code,
+        "duration_seconds": round(command_duration, 3),
+        "report_files": reports["parsed_files"],
+        "summary": report_summary,
+        "failures": reports["failures"],
+    }
+
+    if not has_reports:
+        result["summary"] = {
+            "total": None,
+            "passed": None,
+            "failed": None,
+            "errors": None,
+            "skipped": None,
+            "duration_seconds": round(command_duration, 3),
+        }
+        result["output_tail"] = tail(stdout + ("\n" if stdout and stderr else "") + stderr, tail_lines)
+
+    return result
+
+
+def main() -> int:
+    args = parse_args()
+    root = project_root()
+    command = normalize_command(args.command)
+
+    exit_code, command_duration, stdout, stderr = run_command(command, root)
+    reports = parse_junit_reports(report_paths(root, args.report))
+    result = build_result(command, exit_code, command_duration, stdout, stderr, reports, args.tail_lines)
+
+    output = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.output:
+        output_path = Path(args.output)
+        if not output_path.is_absolute():
+            output_path = root / output_path
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(output + "\n", encoding="utf-8")
+    print(output)
+    return 0 if result["success"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

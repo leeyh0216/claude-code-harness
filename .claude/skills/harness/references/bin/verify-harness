@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -u
+
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+FAILURES=0
+RESULTS_FILE="${TMPDIR:-/tmp}/claude-verify-results.$$"
+: > "${RESULTS_FILE}"
+
+record() {
+  local status="$1"
+  local name="$2"
+  python3 - "$RESULTS_FILE" "$status" "$name" <<'PY'
+import json
+import sys
+
+path, status, name = sys.argv[1:4]
+with open(path, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"status": status, "name": name}, ensure_ascii=False) + "\n")
+PY
+}
+
+pass() {
+  record pass "$1"
+}
+
+fail() {
+  record fail "$1"
+  FAILURES=$((FAILURES + 1))
+}
+
+expect_file() {
+  local path="$1"
+  local name="$2"
+  if [ -f "${HARNESS_DIR}/${path}" ]; then
+    pass "${name}"
+  else
+    fail "${name} (missing ${path})"
+  fi
+}
+
+expect_no_file() {
+  local path="$1"
+  local name="$2"
+  if [ ! -f "${HARNESS_DIR}/${path}" ]; then
+    pass "${name}"
+  else
+    fail "${name} (unexpected ${path})"
+  fi
+}
+
+expect_contains() {
+  local path="$1"
+  local needle="$2"
+  local name="$3"
+  if grep -Fq -- "${needle}" "${HARNESS_DIR}/${path}"; then
+    pass "${name}"
+  else
+    fail "${name} (missing ${needle})"
+  fi
+}
+
+expect_not_contains_tree() {
+  local needle="$1"
+  local name="$2"
+  if grep -F -n "${needle}" "${HARNESS_DIR}"/skills/*/SKILL.md "${HARNESS_DIR}/WORKFLOW.md" >/tmp/claude-verify-match.$$ 2>/dev/null; then
+    fail "${name} ($(head -n 1 /tmp/claude-verify-match.$$))"
+  else
+    pass "${name}"
+  fi
+  rm -f /tmp/claude-verify-match.$$
+}
+
+for skill in implement review commit pr pr-feedback pr-review jira spec harness; do
+  expect_file "skills/${skill}/SKILL.md" "skill exists: ${skill}"
+  expect_contains "skills/${skill}/SKILL.md" "description:" "skill has description: ${skill}"
+done
+
+expect_file "skills/spec/SKILL.md" "spec skill exists"
+
+for skill in commit pr pr-feedback pr-review jira; do
+  expect_contains "skills/${skill}/SKILL.md" "disable-model-invocation: true" "side-effect skill is manual: ${skill}"
+done
+
+expect_contains "skills/commit/SKILL.md" "[티켓명]" "commit uses ticket prefix"
+expect_contains "skills/commit/SKILL.md" "business context" "commit focuses business context"
+expect_file "skills/commit/references/bin/jira-key" "commit-local jira key helper exists"
+expect_file "skills/jira/references/bin/jira-key" "jira-local jira key helper exists"
+expect_file "skills/pr-review/references/bin/gh-pr-inline-comment" "pr-review-local inline comment helper exists"
+expect_file "skills/pr-feedback/references/bin/gh-pr-inline-comment" "pr-feedback-local inline comment helper exists"
+expect_file "skills/implement/references/bin/test-summary" "implement-local test summary helper exists"
+expect_file "skills/implement/references/bin/project-check-summary" "implement-local project check helper exists"
+expect_file "skills/implement/references/bin/coverage-summary" "implement-local coverage helper exists"
+expect_file "skills/review/references/bin/test-summary" "review-local test summary helper exists"
+expect_file "skills/review/references/bin/project-check-summary" "review-local project check helper exists"
+expect_file "skills/review/references/bin/coverage-summary" "review-local coverage helper exists"
+expect_contains "skills/commit/SKILL.md" "skills/commit/references/bin/jira-key" "commit uses commit-local jira key helper"
+expect_contains "skills/jira/SKILL.md" "skills/jira/references/bin/jira-key" "jira uses jira-local jira key helper"
+expect_contains "skills/pr-feedback/SKILL.md" "gh-pr-inline-comment reply" "PR feedback replies to inline comments"
+expect_contains "skills/pr-review/SKILL.md" "gh-pr-inline-comment comment" "PR review posts line comments"
+expect_contains "skills/pr-review/SKILL.md" "Good Comments" "PR review defines good comment guidance"
+expect_contains "skills/pr-review/SKILL.md" 'intent: `must`, `question`, `suggestion`, `nit`, or `praise`' "PR review uses intent labels"
+expect_contains "skills/pr-review/SKILL.md" "Read the PR title and body before reading the diff" "PR review reads PR body before diff"
+expect_contains "skills/pr-feedback/SKILL.md" "Do not answer a code-line comment with a PR-level comment" "PR feedback forbids PR-level replies to line comments"
+expect_contains "skills/pr-feedback/SKILL.md" "gh pr edit" "PR feedback updates stale PR body"
+expect_contains "skills/jira/SKILL.md" "Markdown" "Jira body uses Markdown"
+expect_contains "skills/spec/SKILL.md" "ambiguity <= 5%" "spec uses ambiguity gate"
+expect_contains "skills/spec/SKILL.md" "source of truth" "spec is source of truth"
+expect_contains "skills/spec/SKILL.md" "prefer updating an existing spec" "spec minimizes document count"
+expect_file "skills/spec/references/bin/spec-ambiguity" "spec ambiguity helper exists"
+expect_file "skills/spec/references/bin/spec-next-number" "spec number helper exists"
+expect_file "skills/spec/references/bin/spec-scaffold" "spec scaffold helper exists"
+expect_file "skills/harness/references/bin/pretool-guard" "pretool guard exists"
+expect_file "skills/harness/references/bin/harness-loop" "harness loop exists"
+expect_file "skills/harness/references/bin/harness-record" "harness record helper exists"
+expect_file "skills/harness/references/bin/agent-handoff" "agent handoff helper exists"
+
+expect_not_contains_tree "gh api" "No gh api guidance in skills/workflow"
+expect_not_contains_tree "raw REST" "No raw REST guidance in skills/workflow"
+
+expect_contains "WORKFLOW.md" "토큰" "workflow mentions token economy"
+expect_contains "WORKFLOW.md" "외부 레퍼런스" "workflow mentions external references"
+expect_contains "WORKFLOW.md" "rule 충돌" "workflow mentions rule conflict improvement"
+expect_contains "WORKFLOW.md" "verify-harness" "workflow mentions harness verification"
+expect_contains "WORKFLOW.md" "global harness" "workflow mentions global harness"
+expect_contains "README.md" "dependency-free" "README keeps static checks dependency-free"
+expect_contains "README.md" "project-agnostic" "README keeps static checks project-agnostic"
+expect_contains "README.md" '${CLAUDE_HARNESS_DIR:-$HOME/.claude}/skills/commit/references/bin/jira-key' "README documents commit-local jira-key helper"
+expect_contains "README.md" '${CLAUDE_HARNESS_DIR:-$HOME/.claude}/skills/spec/references/bin/spec-ambiguity' "README documents spec ambiguity helper"
+expect_contains "CLAUDE.md" "Tool Call Failure Loop" "CLAUDE documents tool call failure loop"
+expect_contains "CLAUDE.md" "Agent Handoff" "CLAUDE documents agent handoff"
+expect_contains "skills/implement/SKILL.md" "Do not add project-specific formatter" "implement avoids project-specific formatter dependencies"
+expect_contains "skills/implement/SKILL.md" "static_check.py --changed" "implement runs changed static check"
+expect_contains "skills/review/SKILL.md" "hook/static-check coverage" "review routes deterministic findings to hooks"
+expect_contains "skills/review/SKILL.md" "static_check.py --changed" "review runs changed static check"
+expect_contains "skills/commit/SKILL.md" "static_check.py --staged" "commit runs staged static check"
+expect_contains "README.md" "generated test/build artifacts" "README documents generated artifact check"
+expect_contains "README.md" "controller method validation missing" "README documents controller validation checks"
+expect_contains "README.md" 'component constraints on `@ConfigurationProperties`' "README documents configuration property constraint checks"
+expect_contains "README.md" "JPA associations missing explicit" "README documents lazy association check"
+expect_contains "README.md" "Java test methods missing JUnit annotations" "README documents JUnit annotation check"
+expect_contains "README.md" 'missing `@DisplayName`' "README documents DisplayName check"
+expect_contains "rules/java/testing.md" 'Do not use Java `assert`' "testing rule forbids Java assert"
+
+"${HARNESS_DIR}/skills/harness/references/bin/smoke-check" >/tmp/claude-smoke-output.$$ 2>&1
+smoke_code=$?
+if [ "${smoke_code}" -eq 0 ]; then
+  pass "smoke-check"
+else
+  fail "smoke-check"
+fi
+rm -f /tmp/claude-smoke-output.$$
+
+python3 - "$RESULTS_FILE" "$FAILURES" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+failures = int(sys.argv[2])
+checks = []
+with open(path, encoding="utf-8") as handle:
+    for line in handle:
+        if line.strip():
+            checks.append(json.loads(line))
+payload = {
+    "schema_version": "verify-harness.v1",
+    "status": "pass" if failures == 0 else "fail",
+    "summary": {"checks": len(checks), "failures": failures},
+    "checks": checks,
+}
+print(json.dumps(payload, ensure_ascii=False, indent=2))
+PY
+rm -f "${RESULTS_FILE}"
+if [ "${FAILURES}" -eq 0 ]; then
+  exit 0
+fi
+exit 1

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Suggest the next 3-digit spec number and similar existing specs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import unicodedata
+from pathlib import Path
+
+
+SPEC_FILE_RE = re.compile(r"^(\d{3})[-_](.+)\.md$")
+WORD_RE = re.compile(r"[a-zA-Z0-9가-힣]+")
+ASPECTS = {
+    "be": (1, 499),
+    "backend": (1, 499),
+    "spring": (1, 499),
+    "java": (1, 499),
+    "fe": (500, 999),
+    "frontend": (500, 999),
+    "react": (500, 999),
+}
+
+
+def slugify(title: str) -> str:
+    ascii_title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", ascii_title.lower()).strip("-")
+    return slug or "spec"
+
+
+def tokens(value: str) -> set[str]:
+    return {token.lower() for token in WORD_RE.findall(value) if len(token) > 1}
+
+
+def first_heading_or_name(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return path.stem
+    for line in text.splitlines()[:80]:
+        if line.startswith("# "):
+            return line[2:].strip()
+    return path.stem
+
+
+def aspect_range(aspect: str) -> tuple[int, int]:
+    key = aspect.lower()
+    if key not in ASPECTS:
+        raise SystemExit(f"unknown aspect: {aspect}. Use be or fe.")
+    return ASPECTS[key]
+
+
+def similar_specs(title: str, docs_dir: Path, start: int | None = None, end: int | None = None) -> list[dict[str, object]]:
+    title_tokens = tokens(title)
+    results: list[dict[str, object]] = []
+    if not title_tokens or not docs_dir.exists():
+        return results
+    for path in docs_dir.rglob("*.md"):
+        match = SPEC_FILE_RE.match(path.name)
+        if start is not None and match:
+            number = int(match.group(1))
+            if number < start or number > (end or number):
+                continue
+        label = f"{path.stem} {first_heading_or_name(path)}"
+        spec_tokens = tokens(label)
+        if not spec_tokens:
+            continue
+        score = len(title_tokens & spec_tokens) / len(title_tokens | spec_tokens)
+        if score > 0:
+            results.append({"path": str(path), "score": round(score, 3), "title": first_heading_or_name(path)})
+    return sorted(results, key=lambda item: item["score"], reverse=True)[:5]
+
+
+def existing_numbers(docs_dir: Path, start: int, end: int) -> list[int]:
+    numbers: list[int] = []
+    if not docs_dir.exists():
+        return numbers
+    for path in docs_dir.rglob("*.md"):
+        match = SPEC_FILE_RE.match(path.name)
+        if not match:
+            continue
+        number = int(match.group(1))
+        if start <= number <= end:
+            numbers.append(number)
+    return numbers
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Suggest next 3-digit spec number.")
+    parser.add_argument("title")
+    parser.add_argument("--docs-dir", default="docs/specs")
+    parser.add_argument("--slug")
+    parser.add_argument("--aspect", default="be", help="be/backend/java/spring or fe/frontend/react")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--plain", action="store_true", help="Print only the suggested path.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    docs_dir = Path(args.docs_dir)
+    start, end = aspect_range(args.aspect)
+    numbers = existing_numbers(docs_dir, start, end)
+    next_number = max(numbers, default=start - 1) + 1
+    if next_number > end:
+        raise SystemExit(f"no available spec number in {start:03d}-{end:03d}")
+    number = f"{next_number:03d}"
+    slug = args.slug or slugify(args.title)
+    similar = similar_specs(args.title, docs_dir, start, end)
+    payload = {
+        "schema_version": "spec-next-number.v1",
+        "status": "ok",
+        "aspect": "fe" if start == 500 else "be",
+        "range_start": f"{start:03d}",
+        "range_end": f"{end:03d}",
+        "number": number,
+        "slug": slug,
+        "path": str(docs_dir / f"{number}-{slug}.md"),
+        "similar": similar,
+        "recommendation": "update-existing" if similar and float(similar[0]["score"]) >= 0.35 else "create-new",
+        "policy": "Split BE and FE specs when both are implemented.",
+    }
+    if args.plain:
+        print(payload["path"])
+        if payload["similar"]:
+            print("similar:")
+            for item in payload["similar"]:
+                print(f"- {item['score']}: {item['path']} ({item['title']})")
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

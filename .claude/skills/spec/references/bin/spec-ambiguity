@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Measure unresolved ambiguity in a spec draft or elicitation ledger."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+
+REQUIRED_SECTIONS = (
+    "Problem",
+    "Success Criteria",
+    "Non Goals",
+    "Research",
+    "Design Details",
+    "User Scenarios",
+    "DB Schema",
+    "Domain Model",
+    "Sequence Diagram",
+    "Interface",
+    "Class Diagram",
+    "Message Definition",
+    "REST API",
+    "Trade-offs",
+)
+
+UNRESOLVED_RE = re.compile(
+    r"\b(TBD|TODO|unknown|unclear|unspecified|open question|to be decided|"
+    r"확인 필요|미정|모름|불명확|정해야|모호|모순)\b|[?]{2,}",
+    re.IGNORECASE,
+)
+CHECKBOX_RE = re.compile(r"^\s*[-*]\s+\[( |x|X)\]\s+(.+)$")
+HEADING_RE = re.compile(r"^##+\s+(.+?)\s*$", re.MULTILINE)
+
+
+def load_text(path: Path) -> str:
+    if str(path) == "-":
+        return sys.stdin.read()
+    return path.read_text(encoding="utf-8")
+
+
+def normalize_heading(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+
+def section_present(headings: set[str], required: str) -> bool:
+    required_norm = normalize_heading(required)
+    return any(required_norm == heading or required_norm in heading for heading in headings)
+
+
+def analyze(text: str) -> dict[str, object]:
+    total = 0
+    unresolved = 0
+    issues: list[str] = []
+
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        checkbox = CHECKBOX_RE.match(line)
+        if checkbox:
+            total += 1
+            if checkbox.group(1) == " ":
+                unresolved += 1
+                issues.append(f"line {line_no}: unresolved checklist item: {checkbox.group(2)[:100]}")
+            continue
+        if UNRESOLVED_RE.search(line):
+            total += 1
+            unresolved += 1
+            issues.append(f"line {line_no}: unresolved marker: {line.strip()[:100]}")
+
+    headings = {normalize_heading(match.group(1)) for match in HEADING_RE.finditer(text)}
+    if headings:
+        for section in REQUIRED_SECTIONS:
+            total += 1
+            if not section_present(headings, section):
+                unresolved += 1
+                issues.append(f"missing section: {section}")
+
+    if total == 0:
+        total = len(REQUIRED_SECTIONS)
+        unresolved = total
+        issues.append("no checklist, unresolved marker, or spec heading found")
+
+    ambiguity_percent = round((unresolved / total) * 100, 2)
+    return {
+        "ambiguity_percent": ambiguity_percent,
+        "unresolved": unresolved,
+        "total": total,
+        "issues": issues[:50],
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Measure spec ambiguity.")
+    parser.add_argument("path", help="Markdown spec/ledger path, or '-' for stdin.")
+    parser.add_argument("--threshold", type=float, default=5.0)
+    parser.add_argument("--json", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    result = analyze(load_text(Path(args.path)))
+    result["schema_version"] = "spec-ambiguity.v1"
+    result["threshold"] = args.threshold
+    result["passed"] = float(result["ambiguity_percent"]) <= args.threshold
+    result["status"] = "pass" if result["passed"] else "fail"
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["passed"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
